@@ -1,0 +1,522 @@
+"""Pure-Python NMRA DCC bit-stream framer and packet decoder.
+
+Compatible with CircuitPython (9+/10+) and CPython (3.9+) with zero external
+dependencies.
+"""
+
+# Packet type constants
+PACKET_IDLE = "IDLE"
+PACKET_RESET = "RESET"
+PACKET_STOP = "STOP"
+PACKET_SPEED_28 = "SPEED_28"
+PACKET_SPEED_128 = "SPEED_128"
+PACKET_FUNC_GROUP_1 = "FUNC_1"       # F0-F4
+PACKET_FUNC_GROUP_2_5_8 = "FUNC_5_8" # F5-F8
+PACKET_FUNC_GROUP_2_9_12 = "FUNC_9_12" # F9-F12
+PACKET_FUNC_13_20 = "FUNC_13_20"     # F13-F20
+PACKET_FUNC_21_28 = "FUNC_21_28"     # F21-F28
+PACKET_CONSIST = "CONSIST"
+PACKET_CV_ACCESS = "CV_ACCESS"
+PACKET_ACCESSORY_BASIC = "ACCESSORY_BASIC"
+PACKET_ACCESSORY_EXTENDED = "ACCESSORY_EXTENDED"
+PACKET_UNKNOWN = "UNKNOWN"
+
+# CV access operation codes (1110CCAA)
+CV_OP_VERIFY = 1
+CV_OP_BIT = 2
+CV_OP_WRITE = 3
+
+
+class DCCPacket:
+    """Decoded NMRA DCC packet."""
+
+    __slots__ = (
+        "kind",
+        "address",
+        "is_long_address",
+        "raw",
+        "speed",
+        "direction",
+        "estop",
+        "functions",
+        "output",
+        "active",
+        "aspect",
+        "cv_number",
+        "cv_value",
+        "cv_op",
+        "board_address",
+        "port",
+    )
+
+    def __init__(
+        self,
+        kind,
+        address=0,
+        is_long_address=False,
+        raw=b"",
+        speed=None,
+        direction=None,
+        estop=False,
+        functions=None,
+        output=None,
+        active=None,
+        aspect=None,
+        cv_number=None,
+        cv_value=None,
+        cv_op=None,
+        board_address=None,
+        port=None,
+    ):
+        self.kind = kind
+        self.address = address
+        self.is_long_address = is_long_address
+        self.raw = raw
+        self.speed = speed
+        self.direction = direction
+        self.estop = estop
+        self.functions = functions
+        self.output = output
+        self.active = active
+        self.aspect = aspect
+        self.cv_number = cv_number
+        self.cv_value = cv_value
+        self.cv_op = cv_op
+        self.board_address = board_address
+        self.port = port
+
+    def __repr__(self):
+        parts = [self.kind]
+        if self.kind in (PACKET_IDLE, PACKET_RESET):
+            pass
+        elif self.kind == PACKET_STOP:
+            dir_str = "FWD" if self.direction else "REV"
+            parts.append("dir=%s estop=%s" % (dir_str, self.estop))
+        elif self.kind in (PACKET_SPEED_28, PACKET_SPEED_128):
+            dir_str = "FWD" if self.direction else "REV"
+            if self.estop:
+                spd_str = "ESTOP"
+            else:
+                spd_str = str(self.speed)
+            parts.append("addr=%d%s %s %s" % (
+                self.address,
+                "L" if self.is_long_address else "",
+                dir_str,
+                spd_str,
+            ))
+        elif self.kind in (
+            PACKET_FUNC_GROUP_1,
+            PACKET_FUNC_GROUP_2_5_8,
+            PACKET_FUNC_GROUP_2_9_12,
+            PACKET_FUNC_13_20,
+            PACKET_FUNC_21_28,
+        ):
+            active_fns = []
+            if self.functions:
+                for fn in sorted(self.functions):
+                    if self.functions[fn]:
+                        active_fns.append("F%d" % fn)
+            parts.append("addr=%d%s on=[%s]" % (
+                self.address,
+                "L" if self.is_long_address else "",
+                ",".join(active_fns),
+            ))
+        elif self.kind == PACKET_ACCESSORY_BASIC:
+            parts.append("addr=%d board=%d port=%d out=%d active=%s" % (
+                self.address,
+                self.board_address,
+                self.port,
+                self.output,
+                self.active,
+            ))
+        elif self.kind == PACKET_ACCESSORY_EXTENDED:
+            parts.append("addr=%d board=%d port=%d aspect=%d" % (
+                self.address,
+                self.board_address,
+                self.port,
+                self.aspect,
+            ))
+        elif self.kind == PACKET_CV_ACCESS:
+            parts.append("addr=%d%s op=%d cv=%d val=%d" % (
+                self.address,
+                "L" if self.is_long_address else "",
+                self.cv_op,
+                self.cv_number,
+                self.cv_value,
+            ))
+        else:
+            hex_raw = " ".join("%02X" % b for b in self.raw)
+            parts.append("addr=%d raw=[%s]" % (self.address, hex_raw))
+
+        return "DCCPacket(%s)" % " ".join(parts)
+
+    __str__ = __repr__
+
+
+class DCCBitFramer:
+    """NMRA S-9.2 bit-stream framer.
+
+    Converts a stream of DCC bits (0 or 1) into validated raw packet byte
+    sequences (3 to 6 bytes including the trailing XOR error-detection byte).
+    """
+
+    _PREAMBLE = 0
+    _DATA_BYTE = 1
+    _SEPARATOR = 2
+
+    def __init__(self, min_preamble_bits=10):
+        self.min_preamble_bits = min_preamble_bits
+        self._state = self._PREAMBLE
+        self._ones = 0
+        self._current_byte = 0
+        self._bit_count = 0
+        self._buf = bytearray()
+
+        # Diagnostic counters
+        self.bits_processed = 0
+        self.packets_valid = 0
+        self.packets_invalid_checksum = 0
+        self.packets_invalid_length = 0
+
+    def reset(self):
+        """Reset framing state (counters are preserved)."""
+        self._state = self._PREAMBLE
+        self._ones = 0
+        self._current_byte = 0
+        self._bit_count = 0
+        self._buf = bytearray()
+
+    def feed_bit(self, bit):
+        """Feed a single DCC bit (0 or 1).
+
+        Returns a `bytes` object when a valid packet completes, else `None`.
+        """
+        bit = 1 if bit else 0
+        self.bits_processed += 1
+
+        if self._state == self._PREAMBLE:
+            if bit:
+                self._ones += 1
+            else:
+                if self._ones >= self.min_preamble_bits:
+                    self._buf = bytearray()
+                    self._current_byte = 0
+                    self._bit_count = 0
+                    self._state = self._DATA_BYTE
+                self._ones = 0
+            return None
+
+        if self._state == self._DATA_BYTE:
+            self._current_byte = (self._current_byte << 1) | bit
+            self._bit_count += 1
+            if self._bit_count == 8:
+                if len(self._buf) >= 6:
+                    # Exceeds NMRA S-9.2 max packet size (6 bytes)
+                    self.packets_invalid_length += 1
+                    self._buf = bytearray()
+                    self._state = self._PREAMBLE
+                    self._ones = 0
+                    return None
+                self._buf.append(self._current_byte)
+                self._current_byte = 0
+                self._bit_count = 0
+                self._state = self._SEPARATOR
+            return None
+
+        # _SEPARATOR state
+        if bit == 0:
+            self._state = self._DATA_BYTE
+            return None
+
+        # bit == 1: Packet End Bit!
+        # Per NMRA S-9.2, the terminating '1' bit may also be the first '1' bit
+        # of the next packet's preamble.
+        self._state = self._PREAMBLE
+        self._ones = 1
+
+        pkt_len = len(self._buf)
+        if pkt_len < 3 or pkt_len > 6:
+            self.packets_invalid_length += 1
+            self._buf = bytearray()
+            return None
+
+        xor_sum = 0
+        for b in self._buf:
+            xor_sum ^= b
+
+        if xor_sum != 0:
+            self.packets_invalid_checksum += 1
+            self._buf = bytearray()
+            return None
+
+        self.packets_valid += 1
+        pkt = bytes(self._buf)
+        self._buf = bytearray()
+        return pkt
+
+    def feed_byte(self, byte):
+        """Feed 8 bits MSB-first from an integer byte (0..255).
+
+        Returns a list of completed raw `bytes` packets.
+        """
+        packets = []
+        for shift in range(7, -1, -1):
+            pkt = self.feed_bit((byte >> shift) & 1)
+            if pkt is not None:
+                packets.append(pkt)
+        return packets
+
+    def feed_word32(self, word, out=None):
+        """Feed 32 bits MSB-first from a 32-bit PIO word.
+
+        If `out` list is provided, completed packets are appended to it and `out`
+        is returned; otherwise a new list is returned.
+        """
+        packets = out if out is not None else []
+        for shift in range(31, -1, -1):
+            pkt = self.feed_bit((word >> shift) & 1)
+            if pkt is not None:
+                packets.append(pkt)
+        return packets
+
+
+def _decode_loco_instruction(addr, is_long, instr, raw):
+    """Decode a multi-function (locomotive) instruction payload."""
+    if not instr:
+        return DCCPacket(PACKET_UNKNOWN, address=addr, is_long_address=is_long, raw=raw)
+
+    b0 = instr[0]
+
+    # 01DCSSSS : 28-step speed and direction (S-9.2.1)
+    if (b0 & 0xC0) == 0x40:
+        direction = bool(b0 & 0x20)
+        s = b0 & 0x0F
+        c = (b0 >> 4) & 0x01
+        if s == 0:
+            speed = 0
+            estop = False
+        elif s == 1:
+            speed = 0
+            estop = True
+        else:
+            speed = ((s - 2) << 1) + c + 1
+            estop = False
+        return DCCPacket(
+            PACKET_SPEED_28,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            speed=speed,
+            direction=direction,
+            estop=estop,
+        )
+
+    # 00111111 DDDDDDDD : 128-step speed and direction (S-9.2.1)
+    if b0 == 0x3F and len(instr) >= 2:
+        d = instr[1]
+        direction = bool(d & 0x80)
+        val = d & 0x7F
+        if val == 0:
+            speed = 0
+            estop = False
+        elif val == 1:
+            speed = 0
+            estop = True
+        else:
+            speed = val - 1
+            estop = False
+        return DCCPacket(
+            PACKET_SPEED_128,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            speed=speed,
+            direction=direction,
+            estop=estop,
+        )
+
+    # 100DDDDD : Function Group 1 (F0-F4)
+    if (b0 & 0xE0) == 0x80:
+        funcs = {
+            0: bool(b0 & 0x10),
+            1: bool(b0 & 0x01),
+            2: bool(b0 & 0x02),
+            3: bool(b0 & 0x04),
+            4: bool(b0 & 0x08),
+        }
+        return DCCPacket(
+            PACKET_FUNC_GROUP_1,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            functions=funcs,
+        )
+
+    # 1011DDDD : Function Group 2 (F5-F8)
+    if (b0 & 0xF0) == 0xB0:
+        funcs = {
+            5: bool(b0 & 0x01),
+            6: bool(b0 & 0x02),
+            7: bool(b0 & 0x04),
+            8: bool(b0 & 0x08),
+        }
+        return DCCPacket(
+            PACKET_FUNC_GROUP_2_5_8,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            functions=funcs,
+        )
+
+    # 1010DDDD : Function Group 2 (F9-F12)
+    if (b0 & 0xF0) == 0xA0:
+        funcs = {
+            9: bool(b0 & 0x01),
+            10: bool(b0 & 0x02),
+            11: bool(b0 & 0x04),
+            12: bool(b0 & 0x08),
+        }
+        return DCCPacket(
+            PACKET_FUNC_GROUP_2_9_12,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            functions=funcs,
+        )
+
+    # 11011110 DDDDDDDD : Feature Expansion F13-F20
+    if b0 == 0xDE and len(instr) >= 2:
+        d = instr[1]
+        funcs = {13 + i: bool(d & (1 << i)) for i in range(8)}
+        return DCCPacket(
+            PACKET_FUNC_13_20,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            functions=funcs,
+        )
+
+    # 11011111 DDDDDDDD : Feature Expansion F21-F28
+    if b0 == 0xDF and len(instr) >= 2:
+        d = instr[1]
+        funcs = {21 + i: bool(d & (1 << i)) for i in range(8)}
+        return DCCPacket(
+            PACKET_FUNC_21_28,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            functions=funcs,
+        )
+
+    # 0001CCCC DDDDDDDD : Consist Control
+    if (b0 & 0xF0) == 0x10 and len(instr) >= 2:
+        return DCCPacket(
+            PACKET_CONSIST,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            direction=(b0 & 0x0F) == 0x02,
+            speed=instr[1] & 0x7F,
+        )
+
+    # 1110CCAA AAAAAAAA DDDDDDDD : Configuration Variable Access (Ops Mode)
+    if (b0 & 0xE0) == 0xE0 and len(instr) >= 3:
+        cv_op = (b0 >> 2) & 0x03
+        cv_number = (((b0 & 0x03) << 8) | instr[1]) + 1
+        cv_value = instr[2]
+        return DCCPacket(
+            PACKET_CV_ACCESS,
+            address=addr,
+            is_long_address=is_long,
+            raw=raw,
+            cv_op=cv_op,
+            cv_number=cv_number,
+            cv_value=cv_value,
+        )
+
+    return DCCPacket(PACKET_UNKNOWN, address=addr, is_long_address=is_long, raw=raw)
+
+
+def decode_packet(raw):
+    """Decode a validated raw DCC packet (including trailing XOR byte).
+
+    Returns a `DCCPacket` instance.
+    """
+    if not raw or len(raw) < 3:
+        return DCCPacket(PACKET_UNKNOWN, raw=bytes(raw) if raw else b"")
+
+    raw_bytes = bytes(raw)
+    payload = raw_bytes[:-1]
+    a0 = payload[0]
+
+    # Idle packet: 11111111 00000000
+    if a0 == 0xFF and len(payload) == 2 and payload[1] == 0x00:
+        return DCCPacket(PACKET_IDLE, address=255, raw=raw_bytes)
+
+    # Broadcast packets (address 0)
+    if a0 == 0x00 and len(payload) >= 2:
+        b1 = payload[1]
+        if b1 == 0x00:
+            return DCCPacket(PACKET_RESET, address=0, raw=raw_bytes)
+        if (b1 & 0xC0) == 0x40:
+            return DCCPacket(
+                PACKET_STOP,
+                address=0,
+                raw=raw_bytes,
+                speed=0,
+                direction=bool(b1 & 0x20),
+                estop=(b1 & 0x0F) == 0x01,
+            )
+        return DCCPacket(PACKET_UNKNOWN, address=0, raw=raw_bytes)
+
+    # Short multi-function (locomotive) address: 1..127
+    if 1 <= a0 <= 127:
+        return _decode_loco_instruction(a0, False, payload[1:], raw_bytes)
+
+    # Basic and Extended Accessory decoders: 128..191 (10AAAAAA)
+    if 128 <= a0 <= 191 and len(payload) >= 2:
+        b1 = payload[1]
+        a_low = a0 & 0x3F
+        # High 3 bits in byte 2 (bits 6..4) are ones-complement inverted per S-9.2.1
+        a_high = ((~b1) >> 4) & 0x07
+        board_addr = (a_high << 6) | a_low
+        port = (b1 >> 1) & 0x03
+
+        # Standard NMRA/RCN-213 1-based linear accessory address:
+        # board_addr 1, port 0 -> linear 1; board_addr 0 wraps to 2045..2048.
+        if board_addr > 0:
+            linear_addr = ((board_addr - 1) << 2) + port + 1
+        else:
+            linear_addr = 2045 + port
+
+        # Basic Accessory: 10AAAAAA 1AAACDDR
+        if b1 & 0x80:
+            return DCCPacket(
+                PACKET_ACCESSORY_BASIC,
+                address=linear_addr,
+                raw=raw_bytes,
+                output=b1 & 0x01,
+                active=bool(b1 & 0x08),
+                board_address=board_addr,
+                port=port,
+            )
+
+        # Extended Accessory: 10AAAAAA 0AAA0AA1 DDDDDDDD
+        if (b1 & 0x01) == 0x01 and len(payload) >= 3:
+            return DCCPacket(
+                PACKET_ACCESSORY_EXTENDED,
+                address=linear_addr,
+                raw=raw_bytes,
+                aspect=payload[2],
+                board_address=board_addr,
+                port=port,
+            )
+
+        return DCCPacket(PACKET_UNKNOWN, address=linear_addr, raw=raw_bytes)
+
+    # Extended 14-bit multi-function (locomotive) address: 192..231
+    if 192 <= a0 <= 231 and len(payload) >= 3:
+        long_addr = ((a0 & 0x3F) << 8) | payload[1]
+        return _decode_loco_instruction(long_addr, True, payload[2:], raw_bytes)
+
+    return DCCPacket(PACKET_UNKNOWN, address=a0, raw=raw_bytes)

@@ -1,0 +1,132 @@
+"""High-level CircuitPython NMRA DCC decoder for RP2350."""
+
+from dcc_pio import DCCPIOReceiver
+from dcc_protocol import (
+    DCCBitFramer,
+    PACKET_ACCESSORY_BASIC,
+    PACKET_ACCESSORY_EXTENDED,
+    PACKET_CV_ACCESS,
+    PACKET_FUNC_13_20,
+    PACKET_FUNC_21_28,
+    PACKET_FUNC_GROUP_1,
+    PACKET_FUNC_GROUP_2_5_8,
+    PACKET_FUNC_GROUP_2_9_12,
+    PACKET_IDLE,
+    PACKET_RESET,
+    PACKET_SPEED_128,
+    PACKET_SPEED_28,
+    PACKET_STOP,
+    decode_packet,
+)
+
+
+class DCCDecoder:
+    """Non-blocking NMRA DCC decoder combining PIO bit capture and protocol decoding."""
+
+    def __init__(
+        self,
+        pin=None,
+        pull_up=True,
+        address=None,
+        ignore_idle=True,
+        receiver=None,
+    ):
+        """Initialize the DCC decoder.
+
+        Args:
+            pin: CircuitPython pin (defaults to `board.GP0` when `receiver` is None).
+            pull_up: Enable internal pull-up on the DCC input pin (for open-collector
+                optocouplers like 6N137 / PC817).
+            address: Optional integer address filter. When set, only packets for
+                this address and broadcast packets (address == 0) are returned.
+            ignore_idle: Skip NMRA idle packets (default True).
+            receiver: Optional pre-built receiver object (useful for host testing).
+        """
+        self.address = address
+        self.ignore_idle = ignore_idle
+        self.framer = DCCBitFramer()
+        self._receiver = (
+            receiver
+            if receiver is not None
+            else DCCPIOReceiver(pin=pin, pull_up=pull_up)
+        )
+
+        # Optional callbacks: fn(DCCPacket)
+        self.on_packet = None
+        self.on_speed = None
+        self.on_function = None
+        self.on_accessory = None
+        self.on_reset = None
+        self.on_idle = None
+        self.on_cv = None
+
+    @property
+    def stats(self):
+        """Return framer diagnostic counters."""
+        return {
+            "bits_processed": self.framer.bits_processed,
+            "packets_valid": self.framer.packets_valid,
+            "packets_invalid_checksum": self.framer.packets_invalid_checksum,
+            "packets_invalid_length": self.framer.packets_invalid_length,
+        }
+
+    def _dispatch(self, pkt):
+        if self.on_packet is not None:
+            self.on_packet(pkt)
+
+        kind = pkt.kind
+        if kind in (PACKET_SPEED_28, PACKET_SPEED_128, PACKET_STOP):
+            if self.on_speed is not None:
+                self.on_speed(pkt)
+        elif kind in (
+            PACKET_FUNC_GROUP_1,
+            PACKET_FUNC_GROUP_2_5_8,
+            PACKET_FUNC_GROUP_2_9_12,
+            PACKET_FUNC_13_20,
+            PACKET_FUNC_21_28,
+        ):
+            if self.on_function is not None:
+                self.on_function(pkt)
+        elif kind in (PACKET_ACCESSORY_BASIC, PACKET_ACCESSORY_EXTENDED):
+            if self.on_accessory is not None:
+                self.on_accessory(pkt)
+        elif kind == PACKET_RESET:
+            if self.on_reset is not None:
+                self.on_reset(pkt)
+        elif kind == PACKET_IDLE:
+            if self.on_idle is not None:
+                self.on_idle(pkt)
+        elif kind == PACKET_CV_ACCESS:
+            if self.on_cv is not None:
+                self.on_cv(pkt)
+
+    def poll(self):
+        """Read available PIO data, decode packets, invoke callbacks, and return packets."""
+        raw_packets = self._receiver.read_into_framer(self.framer)
+        decoded = []
+
+        for raw in raw_packets:
+            pkt = decode_packet(raw)
+
+            if self.ignore_idle and pkt.kind == PACKET_IDLE:
+                continue
+
+            if self.address is not None and pkt.address != 0 and pkt.address != self.address:
+                continue
+
+            self._dispatch(pkt)
+            decoded.append(pkt)
+
+        return decoded
+
+    def deinit(self):
+        """Release underlying PIO hardware resources."""
+        if self._receiver is not None:
+            self._receiver.deinit()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.deinit()
+        return False
