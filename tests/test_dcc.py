@@ -427,17 +427,9 @@ class _MockPIOReceiver:
 
 
 class TestDCCDecoderIntegration(unittest.TestCase):
-    def test_filtering_and_callbacks(self):
-        raw_pkts = [
-            make_packet_bytes(0xFF, 0x00),        # Idle (ignored)
-            make_packet_bytes(3, 0x3F, 0x80 | 20), # Loco 3 speed
-            make_packet_bytes(7, 0x91),            # Loco 7 F0+F1 (filtered out)
-            make_packet_bytes(0x00, 0x00),         # Broadcast reset (passes filter)
-        ]
+    def _encode_words(self, raw_pkts):
         bits = encode_dcc_bits(raw_pkts, preamble_bits=14, share_end_bit=True)
         bits.extend([1] * 32)
-
-        # Pack into simulated raw PIO words (inverted relative to DCC bits)
         words = []
         for i in range(0, len(bits) - 31, 32):
             w = 0
@@ -445,28 +437,60 @@ class TestDCCDecoderIntegration(unittest.TestCase):
                 sampled = 0 if b else 1
                 w = (w << 1) | sampled
             words.append(w)
+        return words
+
+    def test_filtering_and_callbacks(self):
+        raw_pkts = [
+            make_packet_bytes(0xFF, 0x00),         # Idle (ignored)
+            make_packet_bytes(3, 0x3F, 0x80 | 20), # Loco 3 speed (passes)
+            make_packet_bytes(7, 0x91),            # Loco 7 F0+F1 (filtered out)
+            make_packet_bytes(0x81, 0xF9),         # Basic accessory addr 1 (passes)
+            make_packet_bytes(0x83, 0xFB),         # Basic accessory addr 10 (passes)
+            make_packet_bytes(0x00, 0x00),         # Broadcast reset (passes)
+        ]
+        words = self._encode_words(raw_pkts)
 
         mock_rx = _MockPIOReceiver(words)
         seen_speed = []
+        seen_accessory = []
         seen_reset = []
         seen_all = []
 
         with DCCDecoder(address=3, ignore_idle=True, receiver=mock_rx) as dec:
             dec.on_speed = seen_speed.append
+            dec.on_accessory = seen_accessory.append
             dec.on_reset = seen_reset.append
             dec.on_packet = seen_all.append
             pkts = dec.poll()
 
         self.assertTrue(mock_rx.deinit_called)
-        self.assertEqual(len(pkts), 2)
+        self.assertEqual(len(pkts), 4)
         self.assertEqual(pkts[0].kind, PACKET_SPEED_128)
         self.assertEqual(pkts[0].address, 3)
         self.assertEqual(pkts[0].speed, 19)
-        self.assertEqual(pkts[1].kind, PACKET_RESET)
+        self.assertEqual(pkts[1].kind, PACKET_ACCESSORY_BASIC)
+        self.assertEqual(pkts[1].address, 1)
+        self.assertEqual(pkts[2].kind, PACKET_ACCESSORY_BASIC)
+        self.assertEqual(pkts[2].address, 10)
+        self.assertEqual(pkts[3].kind, PACKET_RESET)
         self.assertEqual(len(seen_speed), 1)
+        self.assertEqual(len(seen_accessory), 2)
         self.assertEqual(len(seen_reset), 1)
-        self.assertEqual(len(seen_all), 2)
-        self.assertEqual(dec.stats["packets_valid"], 4)
+        self.assertEqual(len(seen_all), 4)
+        self.assertEqual(dec.stats["packets_valid"], 6)
+
+    def test_accessory_address_filter(self):
+        raw_pkts = [
+            make_packet_bytes(0x81, 0xF9),  # Basic accessory addr 1 (filtered out)
+            make_packet_bytes(0x83, 0xFB),  # Basic accessory addr 10 (passes)
+        ]
+        mock_rx = _MockPIOReceiver(self._encode_words(raw_pkts))
+        with DCCDecoder(address=3, accessory_address=10, receiver=mock_rx) as dec:
+            pkts = dec.poll()
+
+        self.assertEqual(len(pkts), 1)
+        self.assertEqual(pkts[0].kind, PACKET_ACCESSORY_BASIC)
+        self.assertEqual(pkts[0].address, 10)
 
 
 if __name__ == "__main__":

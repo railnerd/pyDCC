@@ -14,9 +14,9 @@ from dcc_protocol import (
     PACKET_STOP,
 )
 
-# Set to an integer (e.g., 3) to monitor a single address, or None for all addresses.
-# Note: Broadcast packets (address 0: reset/stop) always pass through the filter.
-FILTER_ADDRESS = 3
+# Set to a locomotive address (e.g., 3) to monitor a single loco, or None for all locos.
+# Note: Accessory packets and broadcast packets (address 0: reset/stop) always pass through.
+LOCO_ADDRESS = 3
 
 
 def handle_speed(pkt):
@@ -55,7 +55,7 @@ print("RP2350 CircuitPython NMRA DCC Decoder starting on GP0...")
 decoder = DCCDecoder(
     pin=board.GP0,
     pull_up=True,
-    address=FILTER_ADDRESS,
+    address=LOCO_ADDRESS,
     ignore_idle=True,
 )
 # Register handlers only for the packet types we want to act on/print.

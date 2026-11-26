@@ -32,6 +32,7 @@ class DCCDecoder:
         pin=None,
         pull_up=True,
         address=None,
+        accessory_address=None,
         ignore_idle=True,
         receiver=None,
     ):
@@ -41,12 +42,17 @@ class DCCDecoder:
             pin: CircuitPython pin (defaults to `board.GP0` when `receiver` is None).
             pull_up: Enable internal pull-up on the DCC input pin (for open-collector
                 optocouplers like 6N137 / PC817).
-            address: Optional integer address filter. When set, only packets for
-                this address and broadcast packets (address == 0) are returned.
+            address: Optional integer locomotive address filter. When set, only
+                locomotive packets for this address and broadcast packets
+                (address == 0) are returned; accessory packets are not filtered
+                by `address`.
+            accessory_address: Optional integer linear accessory address filter.
+                When `None` (default), all accessory packets pass through.
             ignore_idle: Skip NMRA idle packets (default True).
             receiver: Optional pre-built receiver object (useful for host testing).
         """
         self.address = address
+        self.accessory_address = accessory_address
         self.ignore_idle = ignore_idle
         self.framer = DCCBitFramer()
         # Allow injecting a mock receiver during host-side unit tests.
@@ -121,10 +127,23 @@ class DCCDecoder:
             if self.ignore_idle and pkt.kind == PACKET_IDLE:
                 continue
 
-            # Broadcast packets (address == 0: reset / broadcast stop) always
-            # pass through even when filtering to a specific decoder address.
-            if self.address is not None and pkt.address != 0 and pkt.address != self.address:
-                continue
+            if pkt.kind in (PACKET_ACCESSORY_BASIC, PACKET_ACCESSORY_EXTENDED):
+                # Accessory packets are filtered only by `accessory_address`,
+                # allowing all accessory packets through when filtering by loco `address`.
+                if (
+                    self.accessory_address is not None
+                    and pkt.address != self.accessory_address
+                ):
+                    continue
+            else:
+                # Broadcast packets (address == 0: reset / broadcast stop) always
+                # pass through even when filtering to a specific loco address.
+                if (
+                    self.address is not None
+                    and pkt.address != 0
+                    and pkt.address != self.address
+                ):
+                    continue
 
             self._dispatch(pkt)
             decoded.append(pkt)
