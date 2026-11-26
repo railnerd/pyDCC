@@ -18,13 +18,28 @@ from dcc_protocol import (
 # Note: Accessory packets and broadcast packets (address 0: reset/stop) always pass through.
 LOCO_ADDRESS = 3
 
+# Last-seen state caches so repeated DCC refresh packets are only printed on change.
+_last_speed = {}
+_last_functions = {}
+_last_accessory = {}
+
 
 def handle_speed(pkt):
-    """Handle locomotive speed/direction and broadcast stop packets."""
+    """Handle locomotive speed/direction and broadcast stop packets (changes only)."""
     # Broadcast stop/e-stop applies to all locomotives (address == 0).
     if pkt.kind == PACKET_STOP:
+        state = ("STOP", pkt.estop)
+        if _last_speed.get("BROADCAST") == state:
+            return
+        _last_speed["BROADCAST"] = state
         print("[BROADCAST] %s" % ("ESTOP" if pkt.estop else "STOP"))
         return
+
+    key = (pkt.address, pkt.is_long_address)
+    state = (pkt.direction, pkt.speed, pkt.estop)
+    if _last_speed.get(key) == state:
+        return
+    _last_speed[key] = state
 
     # 28-step and 128-step locomotive speed packets:
     # `is_long_address` is True for 14-bit extended addresses (192..231 prefix).
@@ -34,9 +49,38 @@ def handle_speed(pkt):
     print("[LOCO] addr=%s dir=%s speed=%s" % (addr_str, dir_str, spd_str))
 
 
+def handle_function(pkt):
+    """Handle locomotive function group packets F0-F28 (changes only)."""
+    key = (pkt.address, pkt.is_long_address)
+    cached = _last_functions.get(key)
+    if cached is None:
+        cached = {}
+        _last_functions[key] = cached
+
+    # Collect only functions that are newly seen or changed since the last packet.
+    changed = []
+    for fn in sorted(pkt.functions):
+        val = pkt.functions[fn]
+        if fn not in cached or cached[fn] != val:
+            cached[fn] = val
+            changed.append("F%d=%d" % (fn, 1 if val else 0))
+
+    if not changed:
+        return
+
+    addr_str = "%d%s" % (pkt.address, "L" if pkt.is_long_address else "")
+    print("[FUNC] addr=%s %s" % (addr_str, " ".join(changed)))
+
+
 def handle_accessory(pkt):
-    """Handle basic (turnout/coil) and extended (signal aspect) accessory commands."""
+    """Handle basic and extended accessory commands (changes only)."""
+    key = (pkt.kind, pkt.address)
+
     if pkt.kind == PACKET_ACCESSORY_BASIC:
+        state = (pkt.output, pkt.active)
+        if _last_accessory.get(key) == state:
+            return
+        _last_accessory[key] = state
         # `address` is the 1-based linear NMRA accessory address; `board_address`
         # (9-bit) and `port` (0..3) identify the physical decoder output.
         print(
@@ -44,6 +88,9 @@ def handle_accessory(pkt):
             % (pkt.address, pkt.board_address, pkt.port, pkt.output, pkt.active)
         )
     elif pkt.kind == PACKET_ACCESSORY_EXTENDED:
+        if _last_accessory.get(key) == pkt.aspect:
+            return
+        _last_accessory[key] = pkt.aspect
         print(
             "[ACCESSORY EXT] addr=%d (board=%d port=%d) aspect=%d"
             % (pkt.address, pkt.board_address, pkt.port, pkt.aspect)
@@ -59,8 +106,9 @@ decoder = DCCDecoder(
     ignore_idle=True,
 )
 # Register handlers only for the packet types we want to act on/print.
-# Additional hooks available: `on_function`, `on_reset`, `on_cv`, `on_packet`.
+# Additional hooks available: `on_reset`, `on_cv`, `on_packet`.
 decoder.on_speed = handle_speed
+decoder.on_function = handle_function
 decoder.on_accessory = handle_accessory
 
 last_stats_time = time.monotonic()
