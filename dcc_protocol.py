@@ -2,6 +2,14 @@
 
 Compatible with CircuitPython (9+/10+) and CPython (3.9+) with zero external
 dependencies.
+
+NMRA S-9.2 Wire Format:
+  [Preamble: >=10 '1' bits] [0] [Byte 0 (8 bits)] [0] [Byte 1] ... [0] [XOR] [1]
+  - Each data byte is transmitted MSB-first.
+  - A '0' bit precedes every byte (packet start bit and byte separator bits).
+  - A '1' bit terminates the packet (and may double as the first '1' of the
+    next packet's preamble).
+  - The final byte is the bitwise XOR of all preceding bytes in the packet.
 """
 
 # Packet type constants
@@ -10,18 +18,18 @@ PACKET_RESET = "RESET"
 PACKET_STOP = "STOP"
 PACKET_SPEED_28 = "SPEED_28"
 PACKET_SPEED_128 = "SPEED_128"
-PACKET_FUNC_GROUP_1 = "FUNC_1"       # F0-F4
-PACKET_FUNC_GROUP_2_5_8 = "FUNC_5_8" # F5-F8
+PACKET_FUNC_GROUP_1 = "FUNC_1"         # F0-F4
+PACKET_FUNC_GROUP_2_5_8 = "FUNC_5_8"   # F5-F8
 PACKET_FUNC_GROUP_2_9_12 = "FUNC_9_12" # F9-F12
-PACKET_FUNC_13_20 = "FUNC_13_20"     # F13-F20
-PACKET_FUNC_21_28 = "FUNC_21_28"     # F21-F28
+PACKET_FUNC_13_20 = "FUNC_13_20"       # F13-F20
+PACKET_FUNC_21_28 = "FUNC_21_28"       # F21-F28
 PACKET_CONSIST = "CONSIST"
 PACKET_CV_ACCESS = "CV_ACCESS"
 PACKET_ACCESSORY_BASIC = "ACCESSORY_BASIC"
 PACKET_ACCESSORY_EXTENDED = "ACCESSORY_EXTENDED"
 PACKET_UNKNOWN = "UNKNOWN"
 
-# CV access operation codes (1110CCAA)
+# CV access operation codes (1110CCAA -> CC bits)
 CV_OP_VERIFY = 1
 CV_OP_BIT = 2
 CV_OP_WRITE = 3
@@ -30,6 +38,7 @@ CV_OP_WRITE = 3
 class DCCPacket:
     """Decoded NMRA DCC packet."""
 
+    # Using __slots__ keeps per-packet memory overhead small on microcontrollers.
     __slots__ = (
         "kind",
         "address",
@@ -160,11 +169,13 @@ class DCCBitFramer:
     sequences (3 to 6 bytes including the trailing XOR error-detection byte).
     """
 
-    _PREAMBLE = 0
-    _DATA_BYTE = 1
-    _SEPARATOR = 2
+    _PREAMBLE = 0   # Waiting for >= min_preamble_bits consecutive '1's + '0' start bit
+    _DATA_BYTE = 1  # Collecting 8 MSB-first bits of a packet byte
+    _SEPARATOR = 2  # Expecting '0' (next byte follows) or '1' (packet end bit)
 
     def __init__(self, min_preamble_bits=10):
+        # NMRA S-9.2 requires decoders to accept >= 10 preamble bits
+        # (command stations transmit >= 14).
         self.min_preamble_bits = min_preamble_bits
         self._state = self._PREAMBLE
         self._ones = 0
@@ -198,6 +209,7 @@ class DCCBitFramer:
             if bit:
                 self._ones += 1
             else:
+                # A '0' bit after enough '1's is the Packet Start Bit.
                 if self._ones >= self.min_preamble_bits:
                     self._buf = bytearray()
                     self._current_byte = 0
@@ -207,6 +219,7 @@ class DCCBitFramer:
             return None
 
         if self._state == self._DATA_BYTE:
+            # Shift bits in MSB-first until a full 8-bit byte is assembled.
             self._current_byte = (self._current_byte << 1) | bit
             self._bit_count += 1
             if self._bit_count == 8:
@@ -223,7 +236,7 @@ class DCCBitFramer:
                 self._state = self._SEPARATOR
             return None
 
-        # _SEPARATOR state
+        # _SEPARATOR state: '0' = Data Byte Start Bit, '1' = Packet End Bit
         if bit == 0:
             self._state = self._DATA_BYTE
             return None
@@ -240,6 +253,7 @@ class DCCBitFramer:
             self._buf = bytearray()
             return None
 
+        # XOR across all bytes (payload + trailing error-detection byte) must be 0.
         xor_sum = 0
         for b in self._buf:
             xor_sum ^= b
@@ -287,7 +301,9 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
 
     b0 = instr[0]
 
-    # 01DCSSSS : 28-step speed and direction (S-9.2.1)
+    # 01DCSSSS : 28-step speed and direction (NMRA S-9.2.1)
+    # D = direction (1=FWD, 0=REV); C = speed bit 0 (LSB); SSSS = speed bits 4..1.
+    # SSSS == 0 -> stop, SSSS == 1 -> emergency stop, SSSS >= 2 -> steps 1..28.
     if (b0 & 0xC0) == 0x40:
         direction = bool(b0 & 0x20)
         s = b0 & 0x0F
@@ -311,7 +327,8 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
             estop=estop,
         )
 
-    # 00111111 DDDDDDDD : 128-step speed and direction (S-9.2.1)
+    # 00111111 DSSSSSSS : 128-step speed and direction (NMRA S-9.2.1)
+    # D = direction (1=FWD, 0=REV); SSSSSSS: 0=stop, 1=estop, 2..127 -> steps 1..126.
     if b0 == 0x3F and len(instr) >= 2:
         d = instr[1]
         direction = bool(d & 0x80)
@@ -335,7 +352,7 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
             estop=estop,
         )
 
-    # 100DDDDD : Function Group 1 (F0-F4)
+    # 100DDDDD : Function Group 1 — bit 4 is F0 (FL), bits 3..0 are F4..F1.
     if (b0 & 0xE0) == 0x80:
         funcs = {
             0: bool(b0 & 0x10),
@@ -352,7 +369,7 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
             functions=funcs,
         )
 
-    # 1011DDDD : Function Group 2 (F5-F8)
+    # 1011DDDD : Function Group 2 — bits 3..0 are F8..F5.
     if (b0 & 0xF0) == 0xB0:
         funcs = {
             5: bool(b0 & 0x01),
@@ -368,7 +385,7 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
             functions=funcs,
         )
 
-    # 1010DDDD : Function Group 2 (F9-F12)
+    # 1010DDDD : Function Group 2 — bits 3..0 are F12..F9.
     if (b0 & 0xF0) == 0xA0:
         funcs = {
             9: bool(b0 & 0x01),
@@ -384,7 +401,7 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
             functions=funcs,
         )
 
-    # 11011110 DDDDDDDD : Feature Expansion F13-F20
+    # 11011110 DDDDDDDD : Feature Expansion F13-F20 (bit 0 = F13 .. bit 7 = F20)
     if b0 == 0xDE and len(instr) >= 2:
         d = instr[1]
         funcs = {13 + i: bool(d & (1 << i)) for i in range(8)}
@@ -396,7 +413,7 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
             functions=funcs,
         )
 
-    # 11011111 DDDDDDDD : Feature Expansion F21-F28
+    # 11011111 DDDDDDDD : Feature Expansion F21-F28 (bit 0 = F21 .. bit 7 = F28)
     if b0 == 0xDF and len(instr) >= 2:
         d = instr[1]
         funcs = {21 + i: bool(d & (1 << i)) for i in range(8)}
@@ -408,7 +425,7 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
             functions=funcs,
         )
 
-    # 0001CCCC DDDDDDDD : Consist Control
+    # 0001CCCC DDDDDDDD : Consist Control (CCCC=0010 normal, 0011 reversed)
     if (b0 & 0xF0) == 0x10 and len(instr) >= 2:
         return DCCPacket(
             PACKET_CONSIST,
@@ -420,6 +437,7 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
         )
 
     # 1110CCAA AAAAAAAA DDDDDDDD : Configuration Variable Access (Ops Mode)
+    # CC = op (1=verify, 2=bit, 3=write); 10-bit CV index is 0-based (CV# = idx + 1).
     if (b0 & 0xE0) == 0xE0 and len(instr) >= 3:
         cv_op = (b0 >> 2) & 0x03
         cv_number = (((b0 & 0x03) << 8) | instr[1]) + 1
@@ -446,6 +464,7 @@ def decode_packet(raw):
         return DCCPacket(PACKET_UNKNOWN, raw=bytes(raw) if raw else b"")
 
     raw_bytes = bytes(raw)
+    # Strip the trailing XOR checksum byte; framing already verified it is 0.
     payload = raw_bytes[:-1]
     a0 = payload[0]
 
@@ -469,7 +488,7 @@ def decode_packet(raw):
             )
         return DCCPacket(PACKET_UNKNOWN, address=0, raw=raw_bytes)
 
-    # Short multi-function (locomotive) address: 1..127
+    # Short 7-bit multi-function (locomotive) address: 1..127 (0AAAAAAA)
     if 1 <= a0 <= 127:
         return _decode_loco_instruction(a0, False, payload[1:], raw_bytes)
 
@@ -477,7 +496,7 @@ def decode_packet(raw):
     if 128 <= a0 <= 191 and len(payload) >= 2:
         b1 = payload[1]
         a_low = a0 & 0x3F
-        # High 3 bits in byte 2 (bits 6..4) are ones-complement inverted per S-9.2.1
+        # High 3 bits in byte 2 (bits 6..4) are ones-complement inverted per S-9.2.1.
         a_high = ((~b1) >> 4) & 0x07
         board_addr = (a_high << 6) | a_low
         port = (b1 >> 1) & 0x03
@@ -489,7 +508,7 @@ def decode_packet(raw):
         else:
             linear_addr = 2045 + port
 
-        # Basic Accessory: 10AAAAAA 1AAACDDR
+        # Basic Accessory: 10AAAAAA 1AAACDDR (C=active, DD=port 0..3, R=output 0/1)
         if b1 & 0x80:
             return DCCPacket(
                 PACKET_ACCESSORY_BASIC,
@@ -501,7 +520,7 @@ def decode_packet(raw):
                 port=port,
             )
 
-        # Extended Accessory: 10AAAAAA 0AAA0AA1 DDDDDDDD
+        # Extended Accessory (Signal Aspect): 10AAAAAA 0AAA0AA1 DDDDDDDD
         if (b1 & 0x01) == 0x01 and len(payload) >= 3:
             return DCCPacket(
                 PACKET_ACCESSORY_EXTENDED,
@@ -514,7 +533,7 @@ def decode_packet(raw):
 
         return DCCPacket(PACKET_UNKNOWN, address=linear_addr, raw=raw_bytes)
 
-    # Extended 14-bit multi-function (locomotive) address: 192..231
+    # Extended 14-bit multi-function (locomotive) address: 192..231 (11AAAAAA AAAAAAAA)
     if 192 <= a0 <= 231 and len(payload) >= 3:
         long_addr = ((a0 & 0x3F) << 8) | payload[1]
         return _decode_loco_instruction(long_addr, True, payload[2:], raw_bytes)

@@ -1,4 +1,8 @@
-"""High-level CircuitPython NMRA DCC decoder for RP2350."""
+"""High-level CircuitPython NMRA DCC decoder for RP2350.
+
+Data flow:
+  GP0 -> DCCPIOReceiver (PIO RX FIFO) -> DCCBitFramer -> decode_packet -> callbacks
+"""
 
 from dcc_pio import DCCPIOReceiver
 from dcc_protocol import (
@@ -45,13 +49,14 @@ class DCCDecoder:
         self.address = address
         self.ignore_idle = ignore_idle
         self.framer = DCCBitFramer()
+        # Allow injecting a mock receiver during host-side unit tests.
         self._receiver = (
             receiver
             if receiver is not None
             else DCCPIOReceiver(pin=pin, pull_up=pull_up)
         )
 
-        # Optional callbacks: fn(DCCPacket)
+        # Optional callbacks: assign any callable taking a single DCCPacket argument.
         self.on_packet = None
         self.on_speed = None
         self.on_function = None
@@ -71,6 +76,7 @@ class DCCDecoder:
         }
 
     def _dispatch(self, pkt):
+        """Invoke any registered catch-all and packet-type-specific callbacks."""
         if self.on_packet is not None:
             self.on_packet(pkt)
 
@@ -101,7 +107,11 @@ class DCCDecoder:
                 self.on_cv(pkt)
 
     def poll(self):
-        """Read available PIO data, decode packets, invoke callbacks, and return packets."""
+        """Read available PIO data, decode packets, invoke callbacks, and return packets.
+
+        Call this frequently from your main loop so the PIO RX FIFO does not
+        overflow during bursts of short '1' bits.
+        """
         raw_packets = self._receiver.read_into_framer(self.framer)
         decoded = []
 
@@ -111,6 +121,8 @@ class DCCDecoder:
             if self.ignore_idle and pkt.kind == PACKET_IDLE:
                 continue
 
+            # Broadcast packets (address == 0: reset / broadcast stop) always
+            # pass through even when filtering to a specific decoder address.
             if self.address is not None and pkt.address != 0 and pkt.address != self.address:
                 continue
 

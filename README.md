@@ -40,9 +40,13 @@ No external `.mpy` libraries (not even `adafruit_pioasm`) are required.
 import board
 from dcc_decoder import DCCDecoder
 
-decoder = DCCDecoder(pin=board.GP0, address=3)
-decoder.on_speed = lambda pkt: print("Speed:", pkt.speed, "FWD" if pkt.direction else "REV")
-decoder.on_function = lambda pkt: print("Functions:", pkt.functions)
+decoder = DCCDecoder(pin=board.GP0, address=None)
+decoder.on_speed = lambda pkt: print(
+    "Loco", pkt.address, "FWD" if pkt.direction else "REV", pkt.speed
+)
+decoder.on_accessory = lambda pkt: print(
+    "Accessory", pkt.address, "out=", pkt.output, "active=", pkt.active
+)
 
 while True:
     decoder.poll()
