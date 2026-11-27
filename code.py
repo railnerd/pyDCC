@@ -1,16 +1,25 @@
-"""CircuitPython RP2350 NMRA DCC Decoder Monitor (GP0).
+"""CircuitPython RP2350 NMRA DCC Decoder Monitor (GP0) + Tiny 2350 RGB LED.
 
 Expects an optocoupler-isolated DCC track signal connected to GP0 and GND.
 With `pull_up=True`, the RP2350 internal pull-up supports open-collector
 optocoupler outputs (such as 6N137 or PC817).
+
+Onboard Pimoroni Tiny 2350 RGB LED (active-low on GP18/GP19/GP20):
+  - Green: Forward (PWM brightness proportional to locomotive speed)
+  - Red:   Reverse (PWM brightness proportional to locomotive speed)
+  - Blue:  Emergency Stop (ESTOP)
+  - Off:   Speed 0 / normal stop
 """
 
 import time
 import board
+import pwmio
 from dcc_decoder import DCCDecoder
 from dcc_protocol import (
     PACKET_ACCESSORY_BASIC,
     PACKET_ACCESSORY_EXTENDED,
+    PACKET_SPEED_128,
+    PACKET_SPEED_28,
     PACKET_STOP,
 )
 
@@ -18,10 +27,59 @@ from dcc_protocol import (
 # Note: Accessory packets and broadcast packets (address 0: reset/stop) always pass through.
 LOCO_ADDRESS = 3
 
+# RGB LED brightness tuning:
+# - LED_GAMMA: perceptual curve (~2.2) so low speeds look dim and ramp smoothly.
+# - LED_MAX_BRIGHTNESS: overall scale factor (0.0..1.0) so full throttle isn't blinding.
+# - LED_MIN_DUTY: minimum PWM duty for speed > 0 so step 1 is still visibly lit.
+LED_GAMMA = 2.2
+LED_MAX_BRIGHTNESS = 0.6
+LED_MIN_DUTY = 64
+
 # Last-seen state caches so repeated DCC refresh packets are only printed on change.
 _last_speed = {}
 _last_functions = {}
 _last_accessory = {}
+
+# Pimoroni Tiny 2350 onboard RGB LED pins (active-low common-anode: 65535 = OFF, 0 = FULL ON).
+_led_r = pwmio.PWMOut(getattr(board, "LED_R", None) or board.GP18, frequency=5000, duty_cycle=65535)
+_led_g = pwmio.PWMOut(getattr(board, "LED_G", None) or board.GP19, frequency=5000, duty_cycle=65535)
+_led_b = pwmio.PWMOut(getattr(board, "LED_B", None) or board.GP20, frequency=5000, duty_cycle=65535)
+
+
+def set_rgb_pwm(r_duty, g_duty, b_duty):
+    """Set RGB LED brightness (0..65535 each) on the active-low Tiny 2350 LED."""
+    _led_r.duty_cycle = 65535 - max(0, min(65535, r_duty))
+    _led_g.duty_cycle = 65535 - max(0, min(65535, g_duty))
+    _led_b.duty_cycle = 65535 - max(0, min(65535, b_duty))
+
+
+def speed_to_duty(speed, max_speed):
+    """Map speed (0..max_speed) to a gamma-corrected PWM duty (0..65535)."""
+    if speed <= 0:
+        return 0
+    ratio = min(1.0, speed / max_speed)
+    duty = int((ratio ** LED_GAMMA) * LED_MAX_BRIGHTNESS * 65535)
+    return max(LED_MIN_DUTY, min(65535, duty))
+
+
+def update_speed_led(pkt):
+    """Update RGB LED color (Green=FWD, Red=REV, Blue=ESTOP) and PWM speed."""
+    if pkt.kind == PACKET_STOP or pkt.estop:
+        if pkt.estop:
+            set_rgb_pwm(0, 0, int(32768 * LED_MAX_BRIGHTNESS))
+        else:
+            set_rgb_pwm(0, 0, 0)
+        return
+
+    max_speed = 28 if pkt.kind == PACKET_SPEED_28 else 126
+    duty = speed_to_duty(pkt.speed or 0, max_speed)
+
+    if pkt.direction:
+        # Forward -> Green
+        set_rgb_pwm(0, duty, 0)
+    else:
+        # Reverse -> Red
+        set_rgb_pwm(duty, 0, 0)
 
 
 def handle_speed(pkt):
@@ -32,6 +90,7 @@ def handle_speed(pkt):
         if _last_speed.get("BROADCAST") == state:
             return
         _last_speed["BROADCAST"] = state
+        update_speed_led(pkt)
         print("[BROADCAST] %s" % ("ESTOP" if pkt.estop else "STOP"))
         return
 
@@ -40,6 +99,7 @@ def handle_speed(pkt):
     if _last_speed.get(key) == state:
         return
     _last_speed[key] = state
+    update_speed_led(pkt)
 
     # 28-step and 128-step locomotive speed packets:
     # `is_long_address` is True for 14-bit extended addresses (192..231 prefix).
@@ -118,9 +178,9 @@ try:
         # Poll PIO RX FIFO as fast as possible; callbacks fire inside poll().
         decoder.poll()
 
-        # Print framing/checksum health counters once every 10 seconds.
+        # Print framing/checksum health counters once every 30 seconds.
         now = time.monotonic()
-        if now - last_stats_time >= 10.0:
+        if now - last_stats_time >= 30.0:
             last_stats_time = now
             s = decoder.stats
             print(
@@ -133,5 +193,9 @@ try:
                 )
             )
 finally:
-    # Ensure the PIO state machine and GP0 are released cleanly on Ctrl-C / reload.
+    # Turn off RGB LED and release PWM / PIO / GP0 cleanly on Ctrl-C / reload.
+    set_rgb_pwm(0, 0, 0)
+    _led_r.deinit()
+    _led_g.deinit()
+    _led_b.deinit()
     decoder.deinit()
