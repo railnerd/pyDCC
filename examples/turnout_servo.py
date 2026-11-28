@@ -1,7 +1,8 @@
 """Example: DCC Turnout Servo Controller (MicroPython RP2350).
 
-Copy `dcc_protocol.py`, `dcc_pio.py`, `dcc_decoder.py`, and this file (as
-`main.py`) to your MicroPython board via `mpremote`.
+Deploy with `mpremote`:
+  mpremote cp dcc_protocol.py dcc_pio.py dcc_decoder.py : + cp examples/turnout_servo.py :main.py + reset
+(Or use `build/*.mpy` from `./scripts/build_mpy.sh` instead of the `.py` modules.)
 
 Hardware:
   - DCC Front End signal -> GP0 (and 3V3 / GND)
@@ -12,7 +13,8 @@ import machine
 from dcc_decoder import DCCDecoder
 from dcc_protocol import PACKET_ACCESSORY_BASIC
 
-# Linear NMRA accessory address for this turnout (e.g., 1..2044)
+# Linear NMRA accessory address for this turnout (e.g., 1..2044).
+# Pass `accessory_offset=4` (or `-4`) to DCCDecoder if your command station differs by 4.
 TURNOUT_ADDRESS = 1
 
 # Servo throw angles (in degrees, 0..180) — tune to match your turnout linkage

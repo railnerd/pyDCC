@@ -1,7 +1,8 @@
 """Example: DCC Locomotive Motor & Directional Headlights (MicroPython RP2350).
 
-Copy `dcc_protocol.py`, `dcc_pio.py`, `dcc_decoder.py`, and this file (as
-`main.py`) to your MicroPython board via `mpremote`.
+Deploy with `mpremote`:
+  mpremote cp dcc_protocol.py dcc_pio.py dcc_decoder.py : + cp examples/loco_motor_lights.py :main.py + reset
+(Or use `build/*.mpy` from `./scripts/build_mpy.sh` instead of the `.py` modules.)
 
 Hardware:
   - DCC Front End signal -> GP0

@@ -1,6 +1,6 @@
 # pyDCC — MicroPython DCC Decoder for RP2350
 
-Turn a **Pimoroni Tiny 2350**, **Raspberry Pi Pico 2**, or any RP2350 board running **MicroPython** into an NMRA DCC decoder or track-packet monitor — **no external libraries needed**.
+Turn a **Pimoroni Tiny 2350**, **Raspberry Pi Pico 2 / Pico 2 W**, or any RP2350 board running **MicroPython** into an NMRA DCC decoder or track-packet monitor — **no external libraries needed**.
 
 ## What DCC Commands It Decodes
 
@@ -43,7 +43,7 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
 |---|---|---|
 | DCC Track Input | Track Rail A & Rail B | DCC Front End input terminals (polarity doesn't matter) |
 | DCC Signal | Front End `OUT` | RP2350 **`GP0`** |
-| Logic Power | RP2350 `3V3` | Front End `VCC` (power the logic side at **3.3V** for RP2350 safety) |
+| Logic Power | RP2350 `3V3` | Front End `VCC` (power the logic side at **3.3V** for RP2350 safety — on Pico 2 / Pico 2 W this is **Pin 36**, right next to Pin 37 `3V3_EN`) |
 | Logic Ground | RP2350 `GND` | Front End `GND` |
 
 - **`pull_up=True`** is enabled by default on `GP0`, which works out of the box with open-collector optocoupler outputs like the 6N137.
@@ -53,20 +53,21 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
 
 ## Quick Start (5-Minute Setup)
 
-1. Flash MicroPython for RP2350 onto your Tiny 2350 or Pico 2.
-2. Copy the four files to the board's flash using `mpremote`:
+1. Flash **MicroPython** for RP2350 onto your Tiny 2350 or Pico 2 / Pico 2 W.
+2. Find your board's serial port with `mpremote devs` (for example `/dev/cu.usbmodem1101` on macOS, or `COMx` on Windows).
+3. Copy the files to the board's flash and reset:
    ```bash
-   mpremote cp dcc_protocol.py dcc_pio.py dcc_decoder.py main.py : && mpremote reset
+   mpremote cp dcc_protocol.py dcc_pio.py dcc_decoder.py main.py : + reset
    ```
-   *(Optional — smaller flash & lower boot RAM)*: Compile `dcc_protocol.py`, `dcc_pio.py`, and `dcc_decoder.py` into `.mpy` bytecode + native/viper machine code with `mpy-cross` and deploy in one step:
+   *(Recommended — ~73% smaller flash & lower boot RAM)*: Pre-compile `dcc_protocol.py`, `dcc_pio.py`, and `dcc_decoder.py` into `.mpy` bytecode + `@micropython.viper` ARM Thumb-2 machine code and deploy in one step:
    ```bash
    ./scripts/build_mpy.sh --deploy /dev/cu.usbmodem1101
    ```
-3. Open the REPL to watch decoded packets:
+4. Open the REPL to watch decoded packets:
    ```bash
    mpremote repl
    ```
-4. Select **Loco 3** on your throttle or throw a turnout — `main.py` filters out repeated DCC refresh packets, prints only changes, and logs a `[stats]` health line every **30 seconds**:
+5. Select **Loco 3** on your throttle or throw a turnout — `main.py` filters out repeated DCC refresh packets, prints only changes, and logs a `[stats]` health line (including free heap bytes) every **30 seconds**:
 
 ```text
 RP2350 MicroPython NMRA DCC Decoder starting on GP0...
@@ -74,19 +75,24 @@ RP2350 MicroPython NMRA DCC Decoder starting on GP0...
 [LOCO] addr=3 dir=FWD speed=14
 [FUNC] addr=3 F0=1
 [ACCESSORY] addr=1 (board=1 port=0) output=1 active=True
-[stats] bits=123840 valid=1536 bad_xor=0 bad_len=0
+[stats] bits=208350 valid=4356 bad_xor=0 bad_len=0 free=358976
 ```
 
 ### Onboard RGB LED Indicator (Tiny 2350)
 
-When running `main.py` on a **Pimoroni Tiny 2350**, the active-low onboard RGB LED (`GP18`/`GP19`/`GP20`) is auto-detected and gives instant visual feedback for the monitored locomotive:
+When running `main.py` on a **Pimoroni Tiny 2350**, the active-low onboard RGB LED (`GP18`/`GP19`/`GP20`) is auto-detected and gives instant visual feedback for the monitored locomotive (on Pico 2 / Pico 2 W, `USE_RGB_LED` automatically disables it):
 
 | LED Color | Meaning |
 |---|---|
-| **Green** | Forward — PWM brightness scales smoothly with speed (`1–28` or `1–126`) |
-| **Red** | Reverse — PWM brightness scales smoothly with speed |
+| **Green** | Forward — gamma-scaled PWM brightness (`1–28` or `1–126`) |
+| **Red** | Reverse — gamma-scaled PWM brightness |
 | **Blue** | Emergency Stop (`ESTOP`) |
 | **Off** | Speed `0` / normal broadcast stop / DCC signal lost |
+
+You can tune the LED curve at the top of `main.py`:
+- `LED_GAMMA = 2.2` — perceptual gamma curve so low speed steps look dim and ramp smoothly.
+- `LED_MAX_BRIGHTNESS = 0.6` — overall brightness cap (`0.0` to `1.0`).
+- `LED_MIN_DUTY = 64` — minimum non-zero PWM duty so speed step `1` stays visibly lit.
 
 ---
 
@@ -113,23 +119,70 @@ decoder.on_speed = on_speed
 decoder.on_function = on_function
 decoder.on_accessory = on_accessory
 
-while True:
-    decoder.poll()
+try:
+    while True:
+        decoder.poll()
+finally:
+    decoder.deinit()
 ```
 
-### Project Files
+### Callbacks & `DCCPacket` Reference
+
+| Callback | Fires For | Key `DCCPacket` Attributes |
+|---|---|---|
+| `on_speed(pkt)` | 28/128-step speed, broadcast stop | `address`, `is_long_address`, `speed`, `direction` (`True`=FWD), `estop` |
+| `on_function(pkt)` | Function groups F0–F28 | `address`, `is_long_address`, `functions` (`dict` of `{fn: bool}`) |
+| `on_accessory(pkt)` | Basic & extended accessories | `address` (1-based linear), `board_address`, `port` (0–3), `output` (0/1), `active`, `aspect` |
+| `on_reset(pkt)` | Broadcast DCC reset | `address` (`0`) |
+| `on_cv(pkt)` | Ops Mode (POM) CV access | `address`, `cv_op` (1=verify, 2=bit, 3=write), `cv_number` (1–1024), `cv_value` |
+| `on_idle(pkt)` | NMRA idle packets (when `ignore_idle=False`) | `address` (`255`) |
+| `on_signal_loss()` | Fires after `signal_timeout` with no valid DCC packets | *(no arguments)* |
+| `on_packet(pkt)` | Every decoded packet (catch-all) | `kind`, `address`, `raw` |
+
+### `DCCDecoder` Options
+
+- `pin=0` — GPIO pin number (`0` for `GP0`) or `machine.Pin`.
+- `pull_up=True` — enable internal pull-up on the DCC input pin.
+- `address=None` — filter locomotive packets to one address (`None` = all locos; broadcast `0` and accessory packets always pass).
+- `accessory_address=None` — filter accessory packets to one linear address (`None` = all accessories).
+- `only_changes=False` — suppress repeated DCC refresh packets and emit only state changes.
+- `signal_timeout=0.5` — seconds without valid DCC packets before `on_signal_loss()` fires (`None` to disable).
+- `confirm_cv_writes=True` — require two identical consecutive Ops Mode CV write packets per NMRA S-9.2.1.
+- `accessory_offset=0` — shift linear accessory addresses (e.g., `+4` or `-4`) to match your command station.
+- `sm_id=0` — RP2350 PIO state machine index (`0..11`).
+
+---
+
+## Project Files
 
 | File | Purpose |
 |---|---|
-| `main.py` | Ready-to-run MicroPython monitor with change-only printing, 30s stats, signal-loss detection, and auto-detected Tiny 2350 RGB LED |
-| `dcc_decoder.py` | High-level `DCCDecoder` class with address filtering, change detection, signal-loss timeout, and callbacks |
-| `dcc_pio.py` | RP2350 `@rp2.asm_pio` bit-sampler with `JOIN_RX` (8-word hardware RX FIFO) and `DCCPIOReceiver` |
-| `dcc_protocol.py` | Pure-Python zero-allocation NMRA S-9.2 bit framer (`DCCBitFramer` with `@micropython.native`) and S-9.2.1 packet decoder (`decode_packet`) |
+| `main.py` | Ready-to-run MicroPython monitor with change-only printing, 30s stats (`free` heap), signal-loss detection, and auto-detected Tiny 2350 RGB LED |
+| `dcc_decoder.py` | High-level `DCCDecoder` class with address filtering, zero-alloc raw deduplication, signal-loss timeout, and callbacks |
+| `dcc_pio.py` | RP2350 `@rp2.asm_pio` bit-sampler with `JOIN_RX` (8-word hardware RX FIFO) and 30-bit small-int words (`push_thresh=30`) |
+| `dcc_protocol.py` | `@micropython.viper` NMRA S-9.2 bit framer (`DCCBitFramer`) and zero-slice S-9.2.1 packet decoder (`decode_packet`) |
+| `scripts/build_mpy.sh` | Compiles `dcc_protocol.py`, `dcc_pio.py`, and `dcc_decoder.py` with `mpy-cross` (`-march=armv7emsp -O2`) and optionally deploys via `mpremote` |
 | `examples/turnout_servo.py` | Hobby servo turnout controller driven by `on_accessory` |
 | `examples/loco_motor_lights.py` | H-bridge motor + directional F0 headlight decoder with `on_signal_loss` safe-stop |
 | `tests/test_dcc.py` | Host-side unit tests and cycle-accurate PIO waveform simulator |
 
 ---
+
+## Troubleshooting
+
+| Symptom | What to Check |
+|---|---|
+| `mpremote: failed to access ... (it may be in use)` | Close Thonny, `screen`, or any other serial monitor before running `mpremote` or `scripts/build_mpy.sh --deploy`. |
+| `OSError: Device not configured` when wiring Front End | Unplug USB before wiring; on Pico 2 / Pico 2 W ensure Front End `VCC` is on **Pin 36 (`3V3`)**, not Pin 37 (`3V3_EN`). |
+| `[stats]` shows `bits=0` | Verify track power is on, Front End `VCC` is on `3V3`, `GND` is shared, and Front End `OUT` goes to `GP0`. |
+| High `bad_xor` or `bad_len` counts | Check for loose jumper wires, noisy track/dirty wheels, or an optocoupler pull-up issue. |
+| No `[LOCO]` output when turning throttle | Confirm `LOCO_ADDRESS` in `main.py` matches your throttle address (or set `LOCO_ADDRESS = None` to see all locos). |
+
+---
+
+## How It Works Under the Hood
+
+DCC timing pulses are fast (~58 µs for a `'1'` bit, ~100 µs for a `'0'` bit). `pyDCC` uses an RP2350 **PIO** state machine (`dcc_pio.py`) at 1 MHz to sample `GP0` 77 µs after every rising edge and auto-push 30-bit words into an 8-word joined hardware RX FIFO (`JOIN_RX`). Each 30-bit word fits inside MicroPython's 31-bit small integer range (zero bigint allocations), and `@micropython.viper` (`dcc_protocol.py`) runs the bit-framing state machine in ARM registers with zero-allocation refresh deduplication (`dcc_decoder.py`).
 
 ## Running Host Tests
 
