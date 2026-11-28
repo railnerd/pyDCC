@@ -36,7 +36,8 @@ LED_MAX_BRIGHTNESS = 0.6
 LED_MIN_DUTY = 64
 
 # Auto-detect Pimoroni Tiny 2350 (set True/False manually if needed).
-USE_RGB_LED = "Tiny 2350" in getattr(sys.implementation, "_machine", "")
+_machine_name = getattr(sys.implementation, "_machine", "").lower()
+USE_RGB_LED = ("tiny 2350" in _machine_name) or ("tiny2350" in _machine_name)
 
 if USE_RGB_LED:
     # Active-low common-anode RGB LED on GP18 (R), GP19 (G), GP20 (B): 65535 = OFF.
@@ -129,6 +130,8 @@ def handle_signal_loss():
 
 
 print("RP2350 MicroPython NMRA DCC Decoder starting on GP0...")
+if USE_RGB_LED:
+    print("[LED] Tiny 2350 RGB LED enabled (GP18/GP19/GP20)")
 
 decoder = DCCDecoder(
     pin=0,
