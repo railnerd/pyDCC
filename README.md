@@ -27,16 +27,16 @@ Whether you are building custom layout animations, turnout/signal controllers, l
 The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit popularized in his Model Railroad Hobbyist / SMA decoder articles) is a proven, reliable interface between DCC track power and a microcontroller. It optically isolates the track from your RP2350 and converts the bipolar track signal into a clean logic-level pulse stream.
 
 ```text
-  DCC Track               Geoff Bunza                  RP2350 Board
-  ---------             DCC Front End               (Tiny 2350 / Pico 2)
-                       +--------------+
-  Rail A  ------------>| Track In     |   Signal
-  Rail B  ------------>| Track In OUT |-------------->  GP0
-                       |              |   3.3V Power
-                       |          VCC |<--------------  3V3
-                       |              |   Ground
-                       |          GND |<--------------  GND
-                       +--------------+
+  DCC Track                  Geoff Bunza                    RP2350 Board
+  ---------                DCC Front End                 (Tiny 2350 / Pico 2)
+                       +--------------------+
+  Rail A  ------------>| Track In           |   Signal
+  Rail B  ------------>| Track In       OUT |-------------->  GP0
+                       |                    |   3.3V Power
+                       |                VCC |<--------------  3V3
+                       |                    |   Ground
+                       |                GND |<--------------  GND
+                       +--------------------+
 ```
 
 #### Wiring Summary
