@@ -17,6 +17,9 @@ import time
 import machine
 from dcc_decoder import DCCDecoder
 from dcc_protocol import (
+    CV_OP_BIT,
+    CV_OP_VERIFY,
+    CV_OP_WRITE,
     PACKET_ACCESSORY_BASIC,
     PACKET_ACCESSORY_EXTENDED,
     PACKET_SPEED_28,
@@ -123,6 +126,21 @@ def handle_accessory(pkt):
         )
 
 
+def handle_cv(pkt):
+    """Handle Ops Mode (POM) Configuration Variable packets."""
+    addr_str = "%d%s" % (pkt.address, "L" if pkt.is_long_address else "")
+    if pkt.cv_op == CV_OP_WRITE:
+        print("[CV WRITE] addr=%s CV%d=%d" % (addr_str, pkt.cv_number, pkt.cv_value))
+    elif pkt.cv_op == CV_OP_VERIFY:
+        print("[CV VERIFY] addr=%s CV%d=%d" % (addr_str, pkt.cv_number, pkt.cv_value))
+    elif pkt.cv_op == CV_OP_BIT:
+        # 111KDBBB: K=1 write / 0 verify, D=bit value (0/1), BBB=bit index (0..7)
+        op_str = "WRITE" if (pkt.cv_value & 0x10) else "VERIFY"
+        bit_val = (pkt.cv_value >> 3) & 0x01
+        bit_idx = pkt.cv_value & 0x07
+        print("[CV BIT %s] addr=%s CV%d bit%d=%d" % (op_str, addr_str, pkt.cv_number, bit_idx, bit_val))
+
+
 def handle_signal_loss():
     """Turn off LED and notify when DCC track power/signal is lost."""
     set_rgb_pwm(0, 0, 0)
@@ -144,6 +162,7 @@ decoder = DCCDecoder(
 decoder.on_speed = handle_speed
 decoder.on_function = handle_function
 decoder.on_accessory = handle_accessory
+decoder.on_cv = handle_cv
 decoder.on_signal_loss = handle_signal_loss
 
 last_stats_ms = time.ticks_ms()
