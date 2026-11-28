@@ -51,6 +51,10 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
    ```bash
    mpremote cp dcc_protocol.py dcc_pio.py dcc_decoder.py main.py : && mpremote reset
    ```
+   *(Optional — smaller flash & lower boot RAM)*: Compile `dcc_protocol.py`, `dcc_pio.py`, and `dcc_decoder.py` into `.mpy` bytecode + native/viper machine code with `mpy-cross` and deploy in one step:
+   ```bash
+   ./scripts/build_mpy.sh --deploy /dev/cu.usbmodem1101
+   ```
 3. Open the REPL to watch decoded packets:
    ```bash
    mpremote repl

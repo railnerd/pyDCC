@@ -415,10 +415,10 @@ class _MockPIOReceiver:
         self._words = list(words)
         self.deinit_called = False
 
-    def read_into_framer(self, framer, packets=None):
-        pkts = packets if packets is not None else []
+    def read_into_framer(self, framer, packets=None, on_packet=None):
+        pkts = packets if (packets is not None or on_packet is not None) else []
         for w in self._words:
-            framer.feed_word32(w, pkts, True)
+            framer.feed_word32(w, pkts, True, on_packet)
         self._words.clear()
         return pkts
 
@@ -608,12 +608,13 @@ class TestDCCDecoderIntegration(unittest.TestCase):
         self.assertEqual(decode_packet(pkt, accessory_offset=-4).address, -3)
 
         # Fake MicroPython rp2.StateMachine supporting rx_fifo() / get() / active()
+        # with 30-bit words (matching push_thresh=30).
         bits = encode_dcc_bits([pkt], preamble_bits=14)
-        bits.extend([1] * 32)
+        bits.extend([1] * 30)
         words = []
-        for i in range(0, len(bits) - 31, 32):
+        for i in range(0, len(bits) - 29, 30):
             w = 0
-            for b in bits[i : i + 32]:
+            for b in bits[i : i + 30]:
                 w = (w << 1) | (0 if b else 1)
             words.append(w)
 
@@ -641,6 +642,32 @@ class TestDCCDecoderIntegration(unittest.TestCase):
         self.assertFalse(fake_sm.is_active)
         self.assertEqual(len(pkts), 1)
         self.assertEqual(pkts[0].address, 5)
+
+    def test_idle_stream_keeps_signal_without_allocating_packets(self):
+        now = [1.0]
+        idle = make_packet_bytes(0xFF, 0x00)
+        mock_rx = _MockPIOReceiver(self._encode_words([idle, idle]))
+        losses = []
+        dec = DCCDecoder(
+            address=3,
+            ignore_idle=True,
+            signal_timeout=0.5,
+            receiver=mock_rx,
+            clock=lambda: now[0],
+        )
+        dec.on_signal_loss = lambda: losses.append(now[0])
+
+        pkts = dec.poll()
+        self.assertEqual(pkts, [])
+        self.assertTrue(dec.has_signal)
+        self.assertEqual(dec.stats["packets_valid"], 2)
+        self.assertEqual(losses, [])
+
+        now[0] = 1.4
+        dec.poll()
+        self.assertTrue(dec.has_signal)
+        self.assertEqual(losses, [])
+        dec.deinit()
 
 
 if __name__ == "__main__":

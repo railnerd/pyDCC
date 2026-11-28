@@ -91,7 +91,7 @@ class DCCDecoder:
         self.confirm_cv_writes = confirm_cv_writes
         self.accessory_offset = accessory_offset
 
-        self.framer = DCCBitFramer()
+        self.framer = DCCBitFramer(skip_idle=ignore_idle)
         self._custom_clock = clock
         if clock is None:
             self._last_packet_ms = _ticks_ms()
@@ -109,11 +109,13 @@ class DCCDecoder:
         self._last_speed = {}
         self._last_functions = {}
         self._last_accessory = {}
+        self._last_raw = {}
 
         # Pending Ops Mode CV write for NMRA S-9.2.1 two-packet confirmation
         self._pending_cv_write = None
-        # Reusable scratch list to avoid per-poll list allocations when idle
-        self._raw_packets = []
+        # Reusable scratch list and cached bound method to avoid per-poll allocs
+        self._decoded = []
+        self._on_raw = self._handle_raw_packet
 
         # Allow injecting a mock receiver during host-side unit tests.
         self._receiver = (
@@ -153,7 +155,119 @@ class DCCDecoder:
         self._last_speed.clear()
         self._last_functions.clear()
         self._last_accessory.clear()
+        self._last_raw.clear()
         self._pending_cv_write = None
+
+    def _is_duplicate_raw(self, buf, pkt_len):
+        """Zero-allocation raw packet deduplicator using 24-bit small-int keys."""
+        a0 = buf[0]
+
+        if 1 <= a0 <= 127:
+            b1 = buf[1]
+            if (b1 & 0xE0) == 0xE0:
+                return False  # Ops Mode CV write/verify
+            if (b1 & 0xC0) == 0x40:
+                tag = 0x40
+            elif (b1 & 0xE0) == 0x80:
+                tag = 0x80
+            elif (b1 & 0xF0) == 0xB0:
+                tag = 0xB0
+            elif (b1 & 0xF0) == 0xA0:
+                tag = 0xA0
+            else:
+                tag = b1
+            key = (a0 << 8) | tag
+            val = b1 if pkt_len == 3 else ((b1 << 8) | buf[2])
+        elif 192 <= a0 <= 231 and pkt_len >= 4:
+            b2 = buf[2]
+            if (b2 & 0xE0) == 0xE0:
+                return False  # Ops Mode CV write/verify
+            if (b2 & 0xC0) == 0x40:
+                tag = 0x40
+            elif (b2 & 0xE0) == 0x80:
+                tag = 0x80
+            elif (b2 & 0xF0) == 0xB0:
+                tag = 0xB0
+            elif (b2 & 0xF0) == 0xA0:
+                tag = 0xA0
+            else:
+                tag = b2
+            addr14 = ((a0 & 0x3F) << 8) | buf[1]
+            key = (1 << 22) | (addr14 << 8) | tag
+            val = b2 if pkt_len == 4 else ((b2 << 8) | buf[3])
+        elif 128 <= a0 <= 191 and pkt_len >= 3:
+            b1 = buf[1]
+            if b1 & 0x80:
+                key = (2 << 22) | ((a0 & 0x3F) << 8) | (b1 & 0x76)
+                val = b1 & 0x09
+            elif (b1 & 0x01) == 0x01 and pkt_len >= 4:
+                key = (3 << 22) | ((a0 & 0x3F) << 8) | (b1 & 0x76)
+                val = buf[2]
+            else:
+                return False
+        else:
+            return False
+
+        last_raw = self._last_raw
+        if last_raw.get(key, -1) == val:
+            return True
+        last_raw[key] = val
+        return False
+
+    def _handle_raw_packet(self, buf, pkt_len):
+        """Process a single framed packet directly from `DCCBitFramer`."""
+        a0 = buf[0]
+        if self.ignore_idle and pkt_len == 3 and a0 == 0xFF and buf[1] == 0x00:
+            return
+
+        addr_filter = self.address
+        if addr_filter is not None:
+            if 1 <= a0 <= 127:
+                if a0 != addr_filter:
+                    return
+            elif 192 <= a0 <= 231 and pkt_len >= 4:
+                if (((a0 & 0x3F) << 8) | buf[1]) != addr_filter:
+                    return
+
+        if self.only_changes and self._is_duplicate_raw(buf, pkt_len):
+            return
+
+        raw = self.framer.packet_bytes(pkt_len)
+        pkt = decode_packet(raw, accessory_offset=self.accessory_offset)
+
+        if self.ignore_idle and pkt.kind == PACKET_IDLE:
+            return
+
+        if pkt.kind in (PACKET_ACCESSORY_BASIC, PACKET_ACCESSORY_EXTENDED):
+            if (
+                self.accessory_address is not None
+                and pkt.address != self.accessory_address
+            ):
+                return
+        elif (
+            addr_filter is not None
+            and pkt.address != 0
+            and pkt.address != addr_filter
+        ):
+            return
+
+        if self.confirm_cv_writes and pkt.kind == PACKET_CV_ACCESS:
+            if pkt.cv_op == CV_OP_WRITE:
+                sig = (pkt.address, pkt.is_long_address, pkt.cv_number, pkt.cv_value)
+                if self._pending_cv_write != sig:
+                    self._pending_cv_write = sig
+                    return
+                self._pending_cv_write = None
+            else:
+                self._pending_cv_write = None
+
+        if self.only_changes:
+            pkt = self._filter_change(pkt)
+            if pkt is None:
+                return
+
+        self._dispatch(pkt)
+        self._decoded.append(pkt)
 
     def _filter_change(self, pkt):
         """Return `pkt` (or a diff-only copy) if state changed, else `None`."""
@@ -259,13 +373,15 @@ class DCCDecoder:
         Call this frequently from your main loop so the joined RX FIFO stays
         drained and `signal_timeout` stays accurate.
         """
-        raw_packets = self._raw_packets
-        raw_packets.clear()
-        self._receiver.read_into_framer(self.framer, raw_packets)
+        decoded = self._decoded
+        decoded.clear()
+        prev_valid = self.framer.packets_valid
+        self._receiver.read_into_framer(self.framer, None, self._on_raw)
+        saw_valid = self.framer.packets_valid > prev_valid
 
         if self._custom_clock is None:
             now_ms = _ticks_ms()
-            if raw_packets:
+            if saw_valid:
                 self._last_packet_ms = now_ms
                 self._signal_active = True
             elif (
@@ -279,7 +395,7 @@ class DCCDecoder:
                     self.on_signal_loss()
         else:
             now = self._custom_clock()
-            if raw_packets:
+            if saw_valid:
                 self._last_packet_sec = now
                 self._signal_active = True
             elif (
@@ -291,55 +407,6 @@ class DCCDecoder:
                 self.reset_change_cache()
                 if self.on_signal_loss is not None:
                     self.on_signal_loss()
-
-        decoded = []
-
-        for raw in raw_packets:
-            # Fast-path idle skip before allocating a DCCPacket object.
-            if self.ignore_idle and len(raw) == 3 and raw[0] == 0xFF and raw[1] == 0x00:
-                continue
-
-            pkt = decode_packet(raw, accessory_offset=self.accessory_offset)
-
-            if self.ignore_idle and pkt.kind == PACKET_IDLE:
-                continue
-
-            if pkt.kind in (PACKET_ACCESSORY_BASIC, PACKET_ACCESSORY_EXTENDED):
-                # Accessory packets are filtered only by `accessory_address`,
-                # allowing all accessory packets through when filtering by loco `address`.
-                if (
-                    self.accessory_address is not None
-                    and pkt.address != self.accessory_address
-                ):
-                    continue
-            else:
-                # Broadcast packets (address == 0: reset / broadcast stop) always
-                # pass through even when filtering to a specific loco address.
-                if (
-                    self.address is not None
-                    and pkt.address != 0
-                    and pkt.address != self.address
-                ):
-                    continue
-
-            # NMRA S-9.2.1 two-packet confirmation for Ops Mode CV writes
-            if self.confirm_cv_writes and pkt.kind == PACKET_CV_ACCESS:
-                if pkt.cv_op == CV_OP_WRITE:
-                    sig = (pkt.address, pkt.is_long_address, pkt.cv_number, pkt.cv_value)
-                    if self._pending_cv_write != sig:
-                        self._pending_cv_write = sig
-                        continue
-                    self._pending_cv_write = None
-                else:
-                    self._pending_cv_write = None
-
-            if self.only_changes:
-                pkt = self._filter_change(pkt)
-                if pkt is None:
-                    continue
-
-            self._dispatch(pkt)
-            decoded.append(pkt)
 
         return decoded
 

@@ -54,7 +54,7 @@ def _get_pio_program():
         @rp2.asm_pio(
             in_shiftdir=rp2.PIO.SHIFT_LEFT,
             autopush=True,
-            push_thresh=32,
+            push_thresh=30,
             fifo_join=rp2.PIO.JOIN_RX,
         )
         def _dcc_pio():
@@ -118,15 +118,16 @@ class DCCPIOReceiver:
         """Number of 32-bit words currently waiting in the PIO RX FIFO."""
         return self._sm.rx_fifo()
 
-    def read_into_framer(self, framer, packets=None):
+    def read_into_framer(self, framer, packets=None, on_packet=None):
         """Drain available PIO RX words into `framer` and return raw packets."""
-        if packets is None:
+        if packets is None and on_packet is None:
             packets = []
         sm = self._sm
 
         while sm.rx_fifo() > 0:
-            # Invert in 16-bit halves inside feed_word32 to avoid 32-bit bigint allocs.
-            framer.feed_word32(sm.get(), packets, True)
+            # 30-bit words fit in MicroPython small ints (0..0x3FFFFFFF) with zero
+            # heap allocations, and invert in-place inside feed_word30.
+            framer.feed_word30(sm.get(), packets, True, on_packet)
 
         return packets
 
