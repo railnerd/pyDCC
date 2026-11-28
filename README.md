@@ -30,12 +30,12 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
   DCC Track               Geoff Bunza                  RP2350 Board
   ---------             DCC Front End               (Tiny 2350 / Pico 2)
                        +--------------+
-  Rail A  ------------>| Track In     |   3.3V Power
-  Rail B  ------------>| Track In     |<--------------  3V3
-                       |              |   Signal
-                       |     OUT      |-------------->  GP0
+  Rail A  ------------>| Track In     |   Signal
+  Rail B  ------------>| Track In OUT |-------------->  GP0
+                       |              |   3.3V Power
+                       |          VCC |<--------------  3V3
                        |              |   Ground
-                       |     GND      |<--------------  GND
+                       |          GND |<--------------  GND
                        +--------------+
 ```
 
@@ -44,9 +44,9 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
 | Connection | From | To (Tiny 2350 / Pico 2) |
 |---|---|---|
 | DCC Track Input | Track Rail A & Rail B | DCC Front End input terminals (polarity doesn't matter) |
+| DCC Signal | Front End `OUT` | RP2350 **`GP0`** |
 | Logic Power | RP2350 `3V3` | Front End `VCC` (power the logic side at **3.3V** for RP2350 safety) |
 | Logic Ground | RP2350 `GND` | Front End `GND` |
-| DCC Signal | Front End `OUT` | RP2350 **`GP0`** |
 
 - **`pull_up=True`** is enabled by default on `GP0`, which works out of the box with open-collector optocoupler outputs like the 6N137.
 - **Signal polarity doesn't matter:** Because DCC bits are symmetric (50% duty cycle), `pyDCC` decodes the signal properly whether your front-end board inverts the signal or not.
