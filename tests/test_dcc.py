@@ -3,7 +3,7 @@
 import unittest
 
 from dcc_decoder import DCCDecoder
-from dcc_pio import DCC_PIO_PROGRAM
+from dcc_pio import DCC_PIO_PROGRAM, DCCPIOReceiver
 from dcc_protocol import (
     CV_OP_VERIFY,
     CV_OP_WRITE,
@@ -491,6 +491,165 @@ class TestDCCDecoderIntegration(unittest.TestCase):
         self.assertEqual(len(pkts), 1)
         self.assertEqual(pkts[0].kind, PACKET_ACCESSORY_BASIC)
         self.assertEqual(pkts[0].address, 10)
+
+    def test_only_changes_filtering(self):
+        # First poll: speed=10, F0=1 F1=0, accessory 1 out=1
+        batch1 = [
+            make_packet_bytes(3, 0x3F, 0x80 | 11),
+            make_packet_bytes(3, 0x90),            # F0=1, F1..F4=0
+            make_packet_bytes(0x81, 0xF9),         # Acc 1 out=1 active=True
+        ]
+        # Second poll: identical refresh + F1 toggled to 1
+        batch2 = [
+            make_packet_bytes(3, 0x3F, 0x80 | 11), # Duplicate speed -> suppressed
+            make_packet_bytes(3, 0x91),            # Only F1 changed -> {1: True}
+            make_packet_bytes(0x81, 0xF9),         # Duplicate accessory -> suppressed
+        ]
+        mock_rx = _MockPIOReceiver(self._encode_words(batch1))
+        dec = DCCDecoder(address=3, only_changes=True, signal_timeout=None, receiver=mock_rx)
+
+        pkts1 = dec.poll()
+        self.assertEqual(len(pkts1), 3)
+        self.assertEqual(pkts1[1].functions, {0: True, 1: False, 2: False, 3: False, 4: False})
+
+        mock_rx._words = self._encode_words(batch2)
+        pkts2 = dec.poll()
+        self.assertEqual(len(pkts2), 1)
+        self.assertEqual(pkts2[0].functions, {1: True})
+
+        # After reset_change_cache(), same packets are emitted again
+        dec.reset_change_cache()
+        mock_rx._words = self._encode_words(batch2)
+        pkts3 = dec.poll()
+        self.assertEqual(len(pkts3), 3)
+        dec.deinit()
+
+    def test_signal_loss_detection(self):
+        now = [10.0]
+        mock_rx = _MockPIOReceiver(self._encode_words([make_packet_bytes(3, 0x3F, 0x80 | 5)]))
+        losses = []
+
+        dec = DCCDecoder(
+            address=3,
+            only_changes=True,
+            signal_timeout=0.5,
+            receiver=mock_rx,
+            clock=lambda: now[0],
+        )
+        dec.on_signal_loss = lambda: losses.append(now[0])
+
+        # Packet received -> signal active
+        dec.poll()
+        self.assertTrue(dec.has_signal)
+        self.assertEqual(losses, [])
+
+        # Before timeout -> still active
+        now[0] = 10.4
+        dec.poll()
+        self.assertTrue(dec.has_signal)
+        self.assertEqual(losses, [])
+
+        # At timeout -> fires on_signal_loss once and clears change cache
+        now[0] = 10.5
+        dec.poll()
+        self.assertFalse(dec.has_signal)
+        self.assertEqual(losses, [10.5])
+
+        # Subsequent empty polls do not re-fire until signal returns
+        now[0] = 11.0
+        dec.poll()
+        self.assertEqual(losses, [10.5])
+
+        # Same speed packet after signal loss is emitted again (cache was cleared)
+        mock_rx._words = self._encode_words([make_packet_bytes(3, 0x3F, 0x80 | 5)])
+        pkts = dec.poll()
+        self.assertTrue(dec.has_signal)
+        self.assertEqual(len(pkts), 1)
+        dec.deinit()
+
+    def test_cv_write_two_packet_confirmation(self):
+        # CV29 = 6 write packet on loco 3
+        cv_wr = make_packet_bytes(3, 0xEC, 28, 6)
+        cv_wr_other = make_packet_bytes(3, 0xEC, 28, 7)
+        idle = make_packet_bytes(0xFF, 0x00)
+
+        # 1st write held, intervening idle allowed, 2nd identical write fires on_cv
+        words = self._encode_words([cv_wr, idle, cv_wr])
+        mock_rx = _MockPIOReceiver(words)
+        cv_events = []
+        dec = DCCDecoder(address=3, confirm_cv_writes=True, receiver=mock_rx)
+        dec.on_cv = cv_events.append
+
+        pkts = dec.poll()
+        self.assertEqual(len(pkts), 1)
+        self.assertEqual(pkts[0].kind, PACKET_CV_ACCESS)
+        self.assertEqual(pkts[0].cv_number, 29)
+        self.assertEqual(pkts[0].cv_value, 6)
+        self.assertEqual(len(cv_events), 1)
+
+        # Mismatched consecutive write does not confirm
+        mock_rx._words = self._encode_words([cv_wr, cv_wr_other])
+        self.assertEqual(dec.poll(), [])
+
+        # confirm_cv_writes=False dispatches on first write
+        dec2 = DCCDecoder(
+            address=3,
+            confirm_cv_writes=False,
+            receiver=_MockPIOReceiver(self._encode_words([cv_wr])),
+        )
+        self.assertEqual(len(dec2.poll()), 1)
+        dec.deinit()
+        dec2.deinit()
+
+    def test_accessory_offset_and_dma_receiver(self):
+        # Basic accessory addr 1 with +4 offset -> addr 5
+        pkt = make_packet_bytes(0x81, 0xF9)
+        self.assertEqual(decode_packet(pkt, accessory_offset=4).address, 5)
+        self.assertEqual(decode_packet(pkt, accessory_offset=-4).address, -3)
+
+        # Fake StateMachine supporting background_read / last_read / stop_background_read
+        bits = encode_dcc_bits([pkt], preamble_bits=14)
+        bits.extend([1] * 32)
+        words = []
+        for i in range(0, len(bits) - 31, 32):
+            w = 0
+            for b in bits[i : i + 32]:
+                w = (w << 1) | (0 if b else 1)
+            words.append(w)
+
+        class _FakeDMASM:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+                self.bg_started = False
+                self.bg_stopped = False
+                self.deinit_called = False
+
+            def background_read(self, loop=None, loop2=None):
+                self.bg_started = (loop is not None and loop2 is not None)
+
+            @property
+            def last_read(self):
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return []
+
+            def stop_background_read(self):
+                self.bg_stopped = True
+
+            def deinit(self):
+                self.deinit_called = True
+
+        fake_sm = _FakeDMASM([words])
+        rx = DCCPIOReceiver(use_dma=True, _sm=fake_sm)
+        self.assertTrue(fake_sm.bg_started)
+        dec = DCCDecoder(accessory_offset=4, receiver=rx)
+        pkts = dec.poll()
+        dec.deinit()
+
+        self.assertTrue(fake_sm.bg_stopped)
+        self.assertTrue(fake_sm.deinit_called)
+        self.assertEqual(len(pkts), 1)
+        self.assertEqual(pkts[0].address, 5)
 
 
 if __name__ == "__main__":

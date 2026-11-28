@@ -167,6 +167,7 @@ class DCCBitFramer:
 
     Converts a stream of DCC bits (0 or 1) into validated raw packet byte
     sequences (3 to 6 bytes including the trailing XOR error-detection byte).
+    Uses a pre-allocated 6-byte buffer to avoid heap allocations per packet.
     """
 
     _PREAMBLE = 0   # Waiting for >= min_preamble_bits consecutive '1's + '0' start bit
@@ -181,7 +182,9 @@ class DCCBitFramer:
         self._ones = 0
         self._current_byte = 0
         self._bit_count = 0
-        self._buf = bytearray()
+        # Fixed 6-byte scratch buffer (NMRA S-9.2 max packet length is 6 bytes).
+        self._buf = bytearray(6)
+        self._buf_len = 0
 
         # Diagnostic counters
         self.bits_processed = 0
@@ -195,7 +198,7 @@ class DCCBitFramer:
         self._ones = 0
         self._current_byte = 0
         self._bit_count = 0
-        self._buf = bytearray()
+        self._buf_len = 0
 
     def feed_bit(self, bit):
         """Feed a single DCC bit (0 or 1).
@@ -211,7 +214,7 @@ class DCCBitFramer:
             else:
                 # A '0' bit after enough '1's is the Packet Start Bit.
                 if self._ones >= self.min_preamble_bits:
-                    self._buf = bytearray()
+                    self._buf_len = 0
                     self._current_byte = 0
                     self._bit_count = 0
                     self._state = self._DATA_BYTE
@@ -223,14 +226,15 @@ class DCCBitFramer:
             self._current_byte = (self._current_byte << 1) | bit
             self._bit_count += 1
             if self._bit_count == 8:
-                if len(self._buf) >= 6:
+                if self._buf_len >= 6:
                     # Exceeds NMRA S-9.2 max packet size (6 bytes)
                     self.packets_invalid_length += 1
-                    self._buf = bytearray()
+                    self._buf_len = 0
                     self._state = self._PREAMBLE
                     self._ones = 0
                     return None
-                self._buf.append(self._current_byte)
+                self._buf[self._buf_len] = self._current_byte
+                self._buf_len += 1
                 self._current_byte = 0
                 self._bit_count = 0
                 self._state = self._SEPARATOR
@@ -247,26 +251,24 @@ class DCCBitFramer:
         self._state = self._PREAMBLE
         self._ones = 1
 
-        pkt_len = len(self._buf)
+        pkt_len = self._buf_len
+        self._buf_len = 0
         if pkt_len < 3 or pkt_len > 6:
             self.packets_invalid_length += 1
-            self._buf = bytearray()
             return None
 
         # XOR across all bytes (payload + trailing error-detection byte) must be 0.
         xor_sum = 0
-        for b in self._buf:
-            xor_sum ^= b
+        buf = self._buf
+        for i in range(pkt_len):
+            xor_sum ^= buf[i]
 
         if xor_sum != 0:
             self.packets_invalid_checksum += 1
-            self._buf = bytearray()
             return None
 
         self.packets_valid += 1
-        pkt = bytes(self._buf)
-        self._buf = bytearray()
-        return pkt
+        return bytes(buf[:pkt_len])
 
     def feed_byte(self, byte):
         """Feed 8 bits MSB-first from an integer byte (0..255).
@@ -281,16 +283,84 @@ class DCCBitFramer:
         return packets
 
     def feed_word32(self, word, out=None):
-        """Feed 32 bits MSB-first from a 32-bit PIO word.
+        """Feed 32 bits MSB-first from a 32-bit PIO word (inlined fast path).
 
         If `out` list is provided, completed packets are appended to it and `out`
         is returned; otherwise a new list is returned.
         """
         packets = out if out is not None else []
+
+        # Cache instance attributes in locals to minimize attribute lookups in the loop.
+        state = self._state
+        ones = self._ones
+        cur_byte = self._current_byte
+        bit_cnt = self._bit_count
+        buf = self._buf
+        buf_len = self._buf_len
+        min_pre = self.min_preamble_bits
+
+        pkts_ok = 0
+        pkts_xor = 0
+        pkts_len = 0
+
         for shift in range(31, -1, -1):
-            pkt = self.feed_bit((word >> shift) & 1)
-            if pkt is not None:
-                packets.append(pkt)
+            bit = (word >> shift) & 1
+
+            if state == 0:  # _PREAMBLE
+                if bit:
+                    ones += 1
+                else:
+                    if ones >= min_pre:
+                        buf_len = 0
+                        cur_byte = 0
+                        bit_cnt = 0
+                        state = 1  # _DATA_BYTE
+                    ones = 0
+            elif state == 1:  # _DATA_BYTE
+                cur_byte = (cur_byte << 1) | bit
+                bit_cnt += 1
+                if bit_cnt == 8:
+                    if buf_len >= 6:
+                        pkts_len += 1
+                        buf_len = 0
+                        state = 0
+                        ones = 0
+                    else:
+                        buf[buf_len] = cur_byte
+                        buf_len += 1
+                        cur_byte = 0
+                        bit_cnt = 0
+                        state = 2  # _SEPARATOR
+            else:  # _SEPARATOR
+                if bit == 0:
+                    state = 1
+                else:
+                    state = 0
+                    ones = 1
+                    pkt_len = buf_len
+                    buf_len = 0
+                    if pkt_len < 3 or pkt_len > 6:
+                        pkts_len += 1
+                    else:
+                        xor_sum = 0
+                        for i in range(pkt_len):
+                            xor_sum ^= buf[i]
+                        if xor_sum != 0:
+                            pkts_xor += 1
+                        else:
+                            pkts_ok += 1
+                            packets.append(bytes(buf[:pkt_len]))
+
+        self._state = state
+        self._ones = ones
+        self._current_byte = cur_byte
+        self._bit_count = bit_cnt
+        self._buf_len = buf_len
+        self.bits_processed += 32
+        self.packets_valid += pkts_ok
+        self.packets_invalid_checksum += pkts_xor
+        self.packets_invalid_length += pkts_len
+
         return packets
 
 
@@ -455,8 +525,14 @@ def _decode_loco_instruction(addr, is_long, instr, raw):
     return DCCPacket(PACKET_UNKNOWN, address=addr, is_long_address=is_long, raw=raw)
 
 
-def decode_packet(raw):
+def decode_packet(raw, accessory_offset=0):
     """Decode a validated raw DCC packet (including trailing XOR byte).
+
+    Args:
+        raw: Validated packet bytes including trailing XOR checksum.
+        accessory_offset: Optional integer offset added to decoded linear
+            accessory addresses (e.g., +4 or -4 to match RCN-213 vs. NMRA
+            command station numbering).
 
     Returns a `DCCPacket` instance.
     """
@@ -507,6 +583,7 @@ def decode_packet(raw):
             linear_addr = ((board_addr - 1) << 2) + port + 1
         else:
             linear_addr = 2045 + port
+        linear_addr += accessory_offset
 
         # Basic Accessory: 10AAAAAA 1AAACDDR (C=active, DD=port 0..3, R=output 0/1)
         if b1 & 0x80:
