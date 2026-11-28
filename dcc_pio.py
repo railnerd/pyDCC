@@ -1,7 +1,8 @@
-"""RP2350 / RP2040 CircuitPython PIO receiver for NMRA DCC on GP0 (or any pin).
+"""RP2350 / RP2040 MicroPython PIO receiver for NMRA DCC on GP0 (or any pin).
 
-Zero external CircuitPython library dependencies: uses the pre-assembled
-PIO machine code directly with `rp2pio.StateMachine`.
+Uses MicroPython's built-in `@rp2.asm_pio` assembler and `rp2.StateMachine`
+with `fifo_join=rp2.PIO.JOIN_RX` (8-word = 256-bit hardware RX FIFO, ~30-40 ms
+of buffering headroom during GC or display updates).
 
 How the PIO bit-sampler works (at 1 MHz PIO clock = 1 us per cycle):
 ----------------------------------------------------------------------
@@ -24,137 +25,115 @@ At 77 us after the rising edge:
 Because DCC is symmetric (50% duty cycle per bit), this works regardless of
 whether the optocoupler interface inverts the track signal.
 
-Each 32 sampled bits are auto-pushed (MSB-first, `in_shift_right=False`) into
-the RX FIFO as a 32-bit word. `DCCPIOReceiver` XOR-inverts each word with
+Each 32 sampled bits are auto-pushed (MSB-first, `SHIFT_LEFT`) into the joined
+RX FIFO as a 32-bit word. `DCCPIOReceiver` XOR-inverts each word with
 0xFFFFFFFF so 1 represents a DCC '1' bit and 0 represents a DCC '0' bit.
 """
 
 import array
 
-# Pre-assembled 5-instruction PIO program (no adafruit_pioasm dependency needed).
+# Pre-assembled 5-instruction PIO machine code (preserved for host-side tests).
 # 16-bit RP2040/RP2350 PIO instruction format: [15:13 opcode | 12:8 delay | 7:0 args]
 DCC_PIO_PROGRAM = array.array("H", [
-    # 0: wait 0 pin 0 -> opcode=001 (WAIT), delay=0, pol=0, src=01 (PIN), idx=0
-    0x2020,
-    # 1: wait 1 pin 0 [31] -> opcode=001 (WAIT), delay=31, pol=1, src=01 (PIN), idx=0
-    0x3FA0,
-    # 2: nop [31] (encoded as mov y, y [31]) -> opcode=101 (MOV), delay=31, dst=y, src=y
-    0xBF42,
-    # 3: nop [12] (encoded as mov y, y [12]) -> opcode=101 (MOV), delay=12, dst=y, src=y
-    0xAC42,
-    # 4: in pins, 1 -> opcode=010 (IN), delay=0, src=000 (PINS), bit_count=1
-    0x4001,
+    0x2020,  # 0: wait 0 pin 0
+    0x3FA0,  # 1: wait 1 pin 0 [31]
+    0xBF42,  # 2: nop [31]
+    0xAC42,  # 3: nop [12]
+    0x4001,  # 4: in pins, 1
 ])
+
+_pio_program = None
+
+
+def _get_pio_program():
+    """Lazily assemble the MicroPython `@rp2.asm_pio` program."""
+    global _pio_program
+    if _pio_program is None:
+        import rp2
+
+        @rp2.asm_pio(
+            in_shiftdir=rp2.PIO.SHIFT_LEFT,
+            autopush=True,
+            push_thresh=32,
+            fifo_join=rp2.PIO.JOIN_RX,
+        )
+        def _dcc_pio():
+            wrap_target()
+            wait(0, pin, 0)
+            wait(1, pin, 0)[31]
+            nop()[31]
+            nop()[12]
+            in_(pins, 1)
+            wrap()
+
+        _pio_program = _dcc_pio
+    return _pio_program
 
 
 class DCCPIOReceiver:
-    """Reads NMRA DCC bits from a GPIO pin using RP2350/RP2040 PIO."""
+    """Reads NMRA DCC bits from a GPIO pin using RP2350/RP2040 MicroPython PIO."""
 
     def __init__(
         self,
-        pin=None,
+        pin=0,
         pull_up=True,
         sample_freq=1_000_000,
-        buffer_words=8,
-        use_dma=True,
+        sm_id=0,
         _sm=None,
     ):
-        """Initialize the PIO state machine (and optional DMA background ring).
+        """Initialize the MicroPython PIO state machine.
 
         Args:
-            pin: CircuitPython pin (defaults to `board.GP0`).
+            pin: GPIO pin number (int, default 0 for GP0) or `machine.Pin`.
             pull_up: Enable internal pull-up on the DCC input pin.
             sample_freq: PIO clock frequency in Hz (default 1 MHz = 1 us/cycle).
-            buffer_words: 32-bit words per DMA/FIFO read buffer (8 words = 256 bits,
-                ~30-40 ms per buffer).
-            use_dma: Use `background_read` double-buffered DMA if supported by
-                `rp2pio.StateMachine` (prevents FIFO overflow during longer main-loop work).
+            sm_id: RP2040/RP2350 PIO state machine index (0..7 or 0..11 on RP2350).
             _sm: Optional pre-built `StateMachine` (used for host-side unit testing).
         """
         if _sm is None:
-            # Lazy-import CircuitPython hardware modules so host-side tests can
-            # import `DCC_PIO_PROGRAM` without requiring `board` or `rp2pio`.
-            import board
-            import rp2pio
+            import machine
+            import rp2
 
-            if pin is None:
-                pin = board.GP0
+            if isinstance(pin, int):
+                pin_obj = machine.Pin(
+                    pin,
+                    machine.Pin.IN,
+                    machine.Pin.PULL_UP if pull_up else None,
+                )
+            else:
+                pin_obj = pin
 
-            # Configure the PIO state machine:
-            # - frequency=1_000_000: 1 us per PIO cycle (exact divider on 150 MHz RP2350).
-            # - first_in_pin=pin, in_pin_count=1: maps `pin 0` / `pins` to GP0 (or `pin`).
-            # - pull_in_pin_up: bitmask (bit 0 = 1) enables the internal pull-up for
-            #   open-collector optocouplers (e.g., 6N137 / PC817).
-            # - auto_push=True, push_threshold=32: packs 32 bits per FIFO word.
-            # - in_shift_right=False: shifts new bits into LSB so oldest bit is bit 31.
-            # - wrap_target=0, wrap=-1: loops from instruction 4 back to 0 in 0 extra cycles.
-            self._sm = rp2pio.StateMachine(
-                DCC_PIO_PROGRAM,
-                frequency=sample_freq,
-                first_in_pin=pin,
-                in_pin_count=1,
-                pull_in_pin_up=1 if pull_up else 0,
-                auto_push=True,
-                push_threshold=32,
-                in_shift_right=False,
-                wrap_target=0,
-                wrap=-1,
+            self._sm = rp2.StateMachine(
+                sm_id,
+                _get_pio_program(),
+                freq=sample_freq,
+                in_base=pin_obj,
             )
+            self._sm.active(1)
         else:
             self._sm = _sm
-
-        self._dma_enabled = bool(use_dma and hasattr(self._sm, "background_read"))
-        if self._dma_enabled:
-            # Double-buffered DMA ring: hardware fills loop2 while Python reads loop1.
-            self._dma_buf1 = array.array("I", [0] * buffer_words)
-            self._dma_buf2 = array.array("I", [0] * buffer_words)
-            self._buf = None
-            self._sm.background_read(loop=self._dma_buf1, loop2=self._dma_buf2)
-        else:
-            # Pre-allocate FIFO read buffer for polled `readinto()` mode.
-            self._dma_buf1 = None
-            self._dma_buf2 = None
-            self._buf = array.array("I", [0] * buffer_words)
 
     @property
     def in_waiting(self):
         """Number of 32-bit words currently waiting in the PIO RX FIFO."""
-        return self._sm.in_waiting
+        return self._sm.rx_fifo()
 
-    def read_into_framer(self, framer):
+    def read_into_framer(self, framer, packets=None):
         """Drain available PIO RX words into `framer` and return raw packets."""
-        packets = []
+        if packets is None:
+            packets = []
+        sm = self._sm
 
-        if self._dma_enabled:
-            # `last_read` is self-clearing: drain any completed DMA buffers.
-            chunk = self._sm.last_read
-            while chunk:
-                for w in chunk:
-                    # Invert sampled bits: 0 at 77 us = DCC '1', 1 at 77 us = DCC '0'.
-                    framer.feed_word32(w ^ 0xFFFFFFFF, packets)
-                chunk = self._sm.last_read
-            return packets
-
-        buf = self._buf
-        buf_len = len(buf)
-
-        # Polled FIFO fallback: drain all queued 32-bit words in chunks.
-        while self._sm.in_waiting > 0:
-            n = self._sm.in_waiting
-            if n > buf_len:
-                n = buf_len
-            self._sm.readinto(buf, end=n)
-            for i in range(n):
-                framer.feed_word32(buf[i] ^ 0xFFFFFFFF, packets)
+        while sm.rx_fifo() > 0:
+            # Invert in 16-bit halves inside feed_word32 to avoid 32-bit bigint allocs.
+            framer.feed_word32(sm.get(), packets, True)
 
         return packets
 
     def deinit(self):
-        """Stop DMA (if active) and release the PIO state machine and pin."""
+        """Deactivate the PIO state machine."""
         if self._sm is not None:
-            if self._dma_enabled and hasattr(self._sm, "stop_background_read"):
-                self._sm.stop_background_read()
-            self._sm.deinit()
+            self._sm.active(0)
             self._sm = None
 
     def __enter__(self):

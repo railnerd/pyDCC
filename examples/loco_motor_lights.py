@@ -1,7 +1,7 @@
-"""Example: DCC Locomotive Motor & Directional Headlights (CircuitPython RP2350).
+"""Example: DCC Locomotive Motor & Directional Headlights (MicroPython RP2350).
 
 Copy `dcc_protocol.py`, `dcc_pio.py`, `dcc_decoder.py`, and this file (as
-`code.py`) to your CIRCUITPY drive.
+`main.py`) to your MicroPython board via `mpremote`.
 
 Hardware:
   - DCC Front End signal -> GP0
@@ -9,21 +9,17 @@ Hardware:
   - Front / Rear headlight LEDs (with resistors) -> GP4 / GP5
 """
 
-import board
-import digitalio
-import pwmio
+import machine
 from dcc_decoder import DCCDecoder
 from dcc_protocol import PACKET_SPEED_28, PACKET_STOP
 
 LOCO_ADDRESS = 3
 
-motor_fwd = pwmio.PWMOut(board.GP2, frequency=20000, duty_cycle=0)
-motor_rev = pwmio.PWMOut(board.GP3, frequency=20000, duty_cycle=0)
+motor_fwd = machine.PWM(machine.Pin(2), freq=20000, duty_u16=0)
+motor_rev = machine.PWM(machine.Pin(3), freq=20000, duty_u16=0)
 
-headlight_fwd = digitalio.DigitalInOut(board.GP4)
-headlight_fwd.direction = digitalio.Direction.OUTPUT
-headlight_rev = digitalio.DigitalInOut(board.GP5)
-headlight_rev.direction = digitalio.Direction.OUTPUT
+headlight_fwd = machine.Pin(4, machine.Pin.OUT)
+headlight_rev = machine.Pin(5, machine.Pin.OUT)
 
 state = {"dir": True, "speed": 0, "f0": False}
 
@@ -32,17 +28,17 @@ def apply_outputs():
     """Update motor PWM and directional F0 headlights."""
     duty = state["speed"]
     if duty == 0:
-        motor_fwd.duty_cycle = 0
-        motor_rev.duty_cycle = 0
+        motor_fwd.duty_u16(0)
+        motor_rev.duty_u16(0)
     elif state["dir"]:
-        motor_rev.duty_cycle = 0
-        motor_fwd.duty_cycle = duty
+        motor_rev.duty_u16(0)
+        motor_fwd.duty_u16(duty)
     else:
-        motor_fwd.duty_cycle = 0
-        motor_rev.duty_cycle = duty
+        motor_fwd.duty_u16(0)
+        motor_rev.duty_u16(duty)
 
-    headlight_fwd.value = state["f0"] and state["dir"]
-    headlight_rev.value = state["f0"] and not state["dir"]
+    headlight_fwd.value(1 if (state["f0"] and state["dir"]) else 0)
+    headlight_rev.value(1 if (state["f0"] and not state["dir"]) else 0)
 
 
 def on_speed(pkt):
@@ -70,7 +66,7 @@ def on_signal_loss():
 
 
 decoder = DCCDecoder(
-    pin=board.GP0,
+    pin=0,
     address=LOCO_ADDRESS,
     only_changes=True,
     signal_timeout=0.5,
@@ -90,6 +86,4 @@ finally:
     apply_outputs()
     motor_fwd.deinit()
     motor_rev.deinit()
-    headlight_fwd.deinit()
-    headlight_rev.deinit()
     decoder.deinit()

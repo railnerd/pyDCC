@@ -1,7 +1,7 @@
-"""High-level CircuitPython NMRA DCC decoder for RP2350.
+"""High-level MicroPython NMRA DCC decoder for RP2350.
 
 Data flow:
-  GP0 -> DCCPIOReceiver (PIO DMA/FIFO) -> DCCBitFramer -> decode_packet -> callbacks
+  GP0 -> DCCPIOReceiver (PIO joined RX FIFO) -> DCCBitFramer -> decode_packet -> callbacks
 """
 
 import time
@@ -27,13 +27,25 @@ from dcc_protocol import (
     decode_packet,
 )
 
+# MicroPython uses wrapping-safe ticks_ms() / ticks_diff(); CPython fallback
+# lets host-side unit tests run unchanged.
+if hasattr(time, "ticks_ms"):
+    _ticks_ms = time.ticks_ms
+    _ticks_diff = time.ticks_diff
+else:
+    def _ticks_ms():
+        return int(time.monotonic() * 1000)
+
+    def _ticks_diff(a, b):
+        return a - b
+
 
 class DCCDecoder:
     """Non-blocking NMRA DCC decoder combining PIO bit capture and protocol decoding."""
 
     def __init__(
         self,
-        pin=None,
+        pin=0,
         pull_up=True,
         address=None,
         accessory_address=None,
@@ -42,14 +54,14 @@ class DCCDecoder:
         signal_timeout=0.5,
         confirm_cv_writes=True,
         accessory_offset=0,
-        use_dma=True,
+        sm_id=0,
         receiver=None,
         clock=None,
     ):
         """Initialize the DCC decoder.
 
         Args:
-            pin: CircuitPython pin (defaults to `board.GP0` when `receiver` is None).
+            pin: GPIO pin number (default 0 for GP0) or `machine.Pin`.
             pull_up: Enable internal pull-up on the DCC input pin (for open-collector
                 optocouplers like 6N137 / PC817).
             address: Optional integer locomotive address filter. When set, only
@@ -67,9 +79,9 @@ class DCCDecoder:
                 packets before emitting/dispatching `CV_OP_WRITE` per NMRA S-9.2.1.
             accessory_offset: Optional integer offset added to linear accessory
                 addresses (e.g., +4 or -4 to match command station conventions).
-            use_dma: Enable double-buffered DMA background reads in `DCCPIOReceiver`.
+            sm_id: RP2040/RP2350 PIO state machine index (default 0).
             receiver: Optional pre-built receiver object (useful for host testing).
-            clock: Optional monotonic clock callable (defaults to `time.monotonic`).
+            clock: Optional monotonic clock callable returning seconds (for host tests).
         """
         self.address = address
         self.accessory_address = accessory_address
@@ -80,8 +92,17 @@ class DCCDecoder:
         self.accessory_offset = accessory_offset
 
         self.framer = DCCBitFramer()
-        self._clock = clock if clock is not None else time.monotonic
-        self._last_packet_time = self._clock()
+        self._custom_clock = clock
+        if clock is None:
+            self._last_packet_ms = _ticks_ms()
+            self._signal_timeout_ms = (
+                int(signal_timeout * 1000) if signal_timeout is not None else None
+            )
+            self._last_packet_sec = 0.0
+        else:
+            self._last_packet_sec = clock()
+            self._last_packet_ms = 0
+            self._signal_timeout_ms = None
         self._signal_active = False
 
         # State caches used when `only_changes=True`
@@ -91,12 +112,14 @@ class DCCDecoder:
 
         # Pending Ops Mode CV write for NMRA S-9.2.1 two-packet confirmation
         self._pending_cv_write = None
+        # Reusable scratch list to avoid per-poll list allocations when idle
+        self._raw_packets = []
 
         # Allow injecting a mock receiver during host-side unit tests.
         self._receiver = (
             receiver
             if receiver is not None
-            else DCCPIOReceiver(pin=pin, pull_up=pull_up, use_dma=use_dma)
+            else DCCPIOReceiver(pin=pin, pull_up=pull_up, sm_id=sm_id)
         )
 
         # Optional callbacks: assign any callable taking a single DCCPacket argument
@@ -233,28 +256,49 @@ class DCCDecoder:
     def poll(self):
         """Read available PIO data, decode packets, invoke callbacks, and return packets.
 
-        Call this frequently from your main loop so buffers stay drained and
-        `signal_timeout` stays accurate.
+        Call this frequently from your main loop so the joined RX FIFO stays
+        drained and `signal_timeout` stays accurate.
         """
-        raw_packets = self._receiver.read_into_framer(self.framer)
-        now = self._clock()
+        raw_packets = self._raw_packets
+        raw_packets.clear()
+        self._receiver.read_into_framer(self.framer, raw_packets)
 
-        if raw_packets:
-            self._last_packet_time = now
-            self._signal_active = True
-        elif (
-            self._signal_active
-            and self.signal_timeout is not None
-            and (now - self._last_packet_time) >= self.signal_timeout
-        ):
-            self._signal_active = False
-            self.reset_change_cache()
-            if self.on_signal_loss is not None:
-                self.on_signal_loss()
+        if self._custom_clock is None:
+            now_ms = _ticks_ms()
+            if raw_packets:
+                self._last_packet_ms = now_ms
+                self._signal_active = True
+            elif (
+                self._signal_active
+                and self._signal_timeout_ms is not None
+                and _ticks_diff(now_ms, self._last_packet_ms) >= self._signal_timeout_ms
+            ):
+                self._signal_active = False
+                self.reset_change_cache()
+                if self.on_signal_loss is not None:
+                    self.on_signal_loss()
+        else:
+            now = self._custom_clock()
+            if raw_packets:
+                self._last_packet_sec = now
+                self._signal_active = True
+            elif (
+                self._signal_active
+                and self.signal_timeout is not None
+                and (now - self._last_packet_sec) >= self.signal_timeout
+            ):
+                self._signal_active = False
+                self.reset_change_cache()
+                if self.on_signal_loss is not None:
+                    self.on_signal_loss()
 
         decoded = []
 
         for raw in raw_packets:
+            # Fast-path idle skip before allocating a DCCPacket object.
+            if self.ignore_idle and len(raw) == 3 and raw[0] == 0xFF and raw[1] == 0x00:
+                continue
+
             pkt = decode_packet(raw, accessory_offset=self.accessory_offset)
 
             if self.ignore_idle and pkt.kind == PACKET_IDLE:
