@@ -1,7 +1,7 @@
-"""High-level CircuitPython NMRA DCC decoder for RP2350.
+"""High-level MicroPython NMRA DCC decoder for RP2350.
 
 Data flow:
-  GP0 -> DCCPIOReceiver (PIO DMA/FIFO) -> DCCBitFramer -> decode_packet -> callbacks
+  GP0 -> DCCPIOReceiver (PIO joined RX FIFO) -> DCCBitFramer -> decode_packet -> callbacks
 """
 
 import time
@@ -27,13 +27,25 @@ from dcc_protocol import (
     decode_packet,
 )
 
+# MicroPython uses wrapping-safe ticks_ms() / ticks_diff(); CPython fallback
+# lets host-side unit tests run unchanged.
+if hasattr(time, "ticks_ms"):
+    _ticks_ms = time.ticks_ms
+    _ticks_diff = time.ticks_diff
+else:
+    def _ticks_ms():
+        return int(time.monotonic() * 1000)
+
+    def _ticks_diff(a, b):
+        return a - b
+
 
 class DCCDecoder:
     """Non-blocking NMRA DCC decoder combining PIO bit capture and protocol decoding."""
 
     def __init__(
         self,
-        pin=None,
+        pin=0,
         pull_up=True,
         address=None,
         accessory_address=None,
@@ -42,14 +54,14 @@ class DCCDecoder:
         signal_timeout=0.5,
         confirm_cv_writes=True,
         accessory_offset=0,
-        use_dma=True,
+        sm_id=0,
         receiver=None,
         clock=None,
     ):
         """Initialize the DCC decoder.
 
         Args:
-            pin: CircuitPython pin (defaults to `board.GP0` when `receiver` is None).
+            pin: GPIO pin number (default 0 for GP0) or `machine.Pin`.
             pull_up: Enable internal pull-up on the DCC input pin (for open-collector
                 optocouplers like 6N137 / PC817).
             address: Optional integer locomotive address filter. When set, only
@@ -67,9 +79,9 @@ class DCCDecoder:
                 packets before emitting/dispatching `CV_OP_WRITE` per NMRA S-9.2.1.
             accessory_offset: Optional integer offset added to linear accessory
                 addresses (e.g., +4 or -4 to match command station conventions).
-            use_dma: Enable double-buffered DMA background reads in `DCCPIOReceiver`.
+            sm_id: RP2040/RP2350 PIO state machine index (default 0).
             receiver: Optional pre-built receiver object (useful for host testing).
-            clock: Optional monotonic clock callable (defaults to `time.monotonic`).
+            clock: Optional monotonic clock callable returning seconds (for host tests).
         """
         self.address = address
         self.accessory_address = accessory_address
@@ -79,24 +91,37 @@ class DCCDecoder:
         self.confirm_cv_writes = confirm_cv_writes
         self.accessory_offset = accessory_offset
 
-        self.framer = DCCBitFramer()
-        self._clock = clock if clock is not None else time.monotonic
-        self._last_packet_time = self._clock()
+        self.framer = DCCBitFramer(skip_idle=ignore_idle)
+        self._custom_clock = clock
+        if clock is None:
+            self._last_packet_ms = _ticks_ms()
+            self._signal_timeout_ms = (
+                int(signal_timeout * 1000) if signal_timeout is not None else None
+            )
+            self._last_packet_sec = 0.0
+        else:
+            self._last_packet_sec = clock()
+            self._last_packet_ms = 0
+            self._signal_timeout_ms = None
         self._signal_active = False
 
         # State caches used when `only_changes=True`
         self._last_speed = {}
         self._last_functions = {}
         self._last_accessory = {}
+        self._last_raw = {}
 
         # Pending Ops Mode CV write for NMRA S-9.2.1 two-packet confirmation
         self._pending_cv_write = None
+        # Reusable scratch list and cached bound method to avoid per-poll allocs
+        self._decoded = []
+        self._on_raw = self._handle_raw_packet
 
         # Allow injecting a mock receiver during host-side unit tests.
         self._receiver = (
             receiver
             if receiver is not None
-            else DCCPIOReceiver(pin=pin, pull_up=pull_up, use_dma=use_dma)
+            else DCCPIOReceiver(pin=pin, pull_up=pull_up, sm_id=sm_id)
         )
 
         # Optional callbacks: assign any callable taking a single DCCPacket argument
@@ -130,7 +155,119 @@ class DCCDecoder:
         self._last_speed.clear()
         self._last_functions.clear()
         self._last_accessory.clear()
+        self._last_raw.clear()
         self._pending_cv_write = None
+
+    def _is_duplicate_raw(self, buf, pkt_len):
+        """Zero-allocation raw packet deduplicator using 24-bit small-int keys."""
+        a0 = buf[0]
+
+        if 1 <= a0 <= 127:
+            b1 = buf[1]
+            if (b1 & 0xE0) == 0xE0:
+                return False  # Ops Mode CV write/verify
+            if (b1 & 0xC0) == 0x40:
+                tag = 0x40
+            elif (b1 & 0xE0) == 0x80:
+                tag = 0x80
+            elif (b1 & 0xF0) == 0xB0:
+                tag = 0xB0
+            elif (b1 & 0xF0) == 0xA0:
+                tag = 0xA0
+            else:
+                tag = b1
+            key = (a0 << 8) | tag
+            val = b1 if pkt_len == 3 else ((b1 << 8) | buf[2])
+        elif 192 <= a0 <= 231 and pkt_len >= 4:
+            b2 = buf[2]
+            if (b2 & 0xE0) == 0xE0:
+                return False  # Ops Mode CV write/verify
+            if (b2 & 0xC0) == 0x40:
+                tag = 0x40
+            elif (b2 & 0xE0) == 0x80:
+                tag = 0x80
+            elif (b2 & 0xF0) == 0xB0:
+                tag = 0xB0
+            elif (b2 & 0xF0) == 0xA0:
+                tag = 0xA0
+            else:
+                tag = b2
+            addr14 = ((a0 & 0x3F) << 8) | buf[1]
+            key = (1 << 22) | (addr14 << 8) | tag
+            val = b2 if pkt_len == 4 else ((b2 << 8) | buf[3])
+        elif 128 <= a0 <= 191 and pkt_len >= 3:
+            b1 = buf[1]
+            if b1 & 0x80:
+                key = (2 << 22) | ((a0 & 0x3F) << 8) | (b1 & 0x76)
+                val = b1 & 0x09
+            elif (b1 & 0x01) == 0x01 and pkt_len >= 4:
+                key = (3 << 22) | ((a0 & 0x3F) << 8) | (b1 & 0x76)
+                val = buf[2]
+            else:
+                return False
+        else:
+            return False
+
+        last_raw = self._last_raw
+        if last_raw.get(key, -1) == val:
+            return True
+        last_raw[key] = val
+        return False
+
+    def _handle_raw_packet(self, buf, pkt_len):
+        """Process a single framed packet directly from `DCCBitFramer`."""
+        a0 = buf[0]
+        if self.ignore_idle and pkt_len == 3 and a0 == 0xFF and buf[1] == 0x00:
+            return
+
+        addr_filter = self.address
+        if addr_filter is not None:
+            if 1 <= a0 <= 127:
+                if a0 != addr_filter:
+                    return
+            elif 192 <= a0 <= 231 and pkt_len >= 4:
+                if (((a0 & 0x3F) << 8) | buf[1]) != addr_filter:
+                    return
+
+        if self.only_changes and self._is_duplicate_raw(buf, pkt_len):
+            return
+
+        raw = self.framer.packet_bytes(pkt_len)
+        pkt = decode_packet(raw, accessory_offset=self.accessory_offset)
+
+        if self.ignore_idle and pkt.kind == PACKET_IDLE:
+            return
+
+        if pkt.kind in (PACKET_ACCESSORY_BASIC, PACKET_ACCESSORY_EXTENDED):
+            if (
+                self.accessory_address is not None
+                and pkt.address != self.accessory_address
+            ):
+                return
+        elif (
+            addr_filter is not None
+            and pkt.address != 0
+            and pkt.address != addr_filter
+        ):
+            return
+
+        if self.confirm_cv_writes and pkt.kind == PACKET_CV_ACCESS:
+            if pkt.cv_op == CV_OP_WRITE:
+                sig = (pkt.address, pkt.is_long_address, pkt.cv_number, pkt.cv_value)
+                if self._pending_cv_write != sig:
+                    self._pending_cv_write = sig
+                    return
+                self._pending_cv_write = None
+            else:
+                self._pending_cv_write = None
+
+        if self.only_changes:
+            pkt = self._filter_change(pkt)
+            if pkt is None:
+                return
+
+        self._dispatch(pkt)
+        self._decoded.append(pkt)
 
     def _filter_change(self, pkt):
         """Return `pkt` (or a diff-only copy) if state changed, else `None`."""
@@ -233,69 +370,43 @@ class DCCDecoder:
     def poll(self):
         """Read available PIO data, decode packets, invoke callbacks, and return packets.
 
-        Call this frequently from your main loop so buffers stay drained and
-        `signal_timeout` stays accurate.
+        Call this frequently from your main loop so the joined RX FIFO stays
+        drained and `signal_timeout` stays accurate.
         """
-        raw_packets = self._receiver.read_into_framer(self.framer)
-        now = self._clock()
+        decoded = self._decoded
+        decoded.clear()
+        prev_valid = self.framer.packets_valid
+        self._receiver.read_into_framer(self.framer, None, self._on_raw)
+        saw_valid = self.framer.packets_valid > prev_valid
 
-        if raw_packets:
-            self._last_packet_time = now
-            self._signal_active = True
-        elif (
-            self._signal_active
-            and self.signal_timeout is not None
-            and (now - self._last_packet_time) >= self.signal_timeout
-        ):
-            self._signal_active = False
-            self.reset_change_cache()
-            if self.on_signal_loss is not None:
-                self.on_signal_loss()
-
-        decoded = []
-
-        for raw in raw_packets:
-            pkt = decode_packet(raw, accessory_offset=self.accessory_offset)
-
-            if self.ignore_idle and pkt.kind == PACKET_IDLE:
-                continue
-
-            if pkt.kind in (PACKET_ACCESSORY_BASIC, PACKET_ACCESSORY_EXTENDED):
-                # Accessory packets are filtered only by `accessory_address`,
-                # allowing all accessory packets through when filtering by loco `address`.
-                if (
-                    self.accessory_address is not None
-                    and pkt.address != self.accessory_address
-                ):
-                    continue
-            else:
-                # Broadcast packets (address == 0: reset / broadcast stop) always
-                # pass through even when filtering to a specific loco address.
-                if (
-                    self.address is not None
-                    and pkt.address != 0
-                    and pkt.address != self.address
-                ):
-                    continue
-
-            # NMRA S-9.2.1 two-packet confirmation for Ops Mode CV writes
-            if self.confirm_cv_writes and pkt.kind == PACKET_CV_ACCESS:
-                if pkt.cv_op == CV_OP_WRITE:
-                    sig = (pkt.address, pkt.is_long_address, pkt.cv_number, pkt.cv_value)
-                    if self._pending_cv_write != sig:
-                        self._pending_cv_write = sig
-                        continue
-                    self._pending_cv_write = None
-                else:
-                    self._pending_cv_write = None
-
-            if self.only_changes:
-                pkt = self._filter_change(pkt)
-                if pkt is None:
-                    continue
-
-            self._dispatch(pkt)
-            decoded.append(pkt)
+        if self._custom_clock is None:
+            now_ms = _ticks_ms()
+            if saw_valid:
+                self._last_packet_ms = now_ms
+                self._signal_active = True
+            elif (
+                self._signal_active
+                and self._signal_timeout_ms is not None
+                and _ticks_diff(now_ms, self._last_packet_ms) >= self._signal_timeout_ms
+            ):
+                self._signal_active = False
+                self.reset_change_cache()
+                if self.on_signal_loss is not None:
+                    self.on_signal_loss()
+        else:
+            now = self._custom_clock()
+            if saw_valid:
+                self._last_packet_sec = now
+                self._signal_active = True
+            elif (
+                self._signal_active
+                and self.signal_timeout is not None
+                and (now - self._last_packet_sec) >= self.signal_timeout
+            ):
+                self._signal_active = False
+                self.reset_change_cache()
+                if self.on_signal_loss is not None:
+                    self.on_signal_loss()
 
         return decoded
 

@@ -415,10 +415,10 @@ class _MockPIOReceiver:
         self._words = list(words)
         self.deinit_called = False
 
-    def read_into_framer(self, framer):
-        pkts = []
+    def read_into_framer(self, framer, packets=None, on_packet=None):
+        pkts = packets if (packets is not None or on_packet is not None) else []
         for w in self._words:
-            framer.feed_word32(w ^ 0xFFFFFFFF, pkts)
+            framer.feed_word32(w, pkts, True, on_packet)
         self._words.clear()
         return pkts
 
@@ -601,55 +601,73 @@ class TestDCCDecoderIntegration(unittest.TestCase):
         dec.deinit()
         dec2.deinit()
 
-    def test_accessory_offset_and_dma_receiver(self):
+    def test_accessory_offset_and_pio_receiver(self):
         # Basic accessory addr 1 with +4 offset -> addr 5
         pkt = make_packet_bytes(0x81, 0xF9)
         self.assertEqual(decode_packet(pkt, accessory_offset=4).address, 5)
         self.assertEqual(decode_packet(pkt, accessory_offset=-4).address, -3)
 
-        # Fake StateMachine supporting background_read / last_read / stop_background_read
+        # Fake MicroPython rp2.StateMachine supporting rx_fifo() / get() / active()
+        # with 30-bit words (matching push_thresh=30).
         bits = encode_dcc_bits([pkt], preamble_bits=14)
-        bits.extend([1] * 32)
+        bits.extend([1] * 30)
         words = []
-        for i in range(0, len(bits) - 31, 32):
+        for i in range(0, len(bits) - 29, 30):
             w = 0
-            for b in bits[i : i + 32]:
+            for b in bits[i : i + 30]:
                 w = (w << 1) | (0 if b else 1)
             words.append(w)
 
-        class _FakeDMASM:
-            def __init__(self, chunks):
-                self._chunks = list(chunks)
-                self.bg_started = False
-                self.bg_stopped = False
-                self.deinit_called = False
+        class _FakeMicroPythonSM:
+            def __init__(self, fifo_words):
+                self._fifo = list(fifo_words)
+                self.is_active = True
 
-            def background_read(self, loop=None, loop2=None):
-                self.bg_started = (loop is not None and loop2 is not None)
+            def rx_fifo(self):
+                return len(self._fifo)
 
-            @property
-            def last_read(self):
-                if self._chunks:
-                    return self._chunks.pop(0)
-                return []
+            def get(self):
+                return self._fifo.pop(0)
 
-            def stop_background_read(self):
-                self.bg_stopped = True
+            def active(self, val):
+                self.is_active = bool(val)
 
-            def deinit(self):
-                self.deinit_called = True
-
-        fake_sm = _FakeDMASM([words])
-        rx = DCCPIOReceiver(use_dma=True, _sm=fake_sm)
-        self.assertTrue(fake_sm.bg_started)
+        fake_sm = _FakeMicroPythonSM(words)
+        rx = DCCPIOReceiver(_sm=fake_sm)
+        self.assertEqual(rx.in_waiting, len(words))
         dec = DCCDecoder(accessory_offset=4, receiver=rx)
         pkts = dec.poll()
         dec.deinit()
 
-        self.assertTrue(fake_sm.bg_stopped)
-        self.assertTrue(fake_sm.deinit_called)
+        self.assertFalse(fake_sm.is_active)
         self.assertEqual(len(pkts), 1)
         self.assertEqual(pkts[0].address, 5)
+
+    def test_idle_stream_keeps_signal_without_allocating_packets(self):
+        now = [1.0]
+        idle = make_packet_bytes(0xFF, 0x00)
+        mock_rx = _MockPIOReceiver(self._encode_words([idle, idle]))
+        losses = []
+        dec = DCCDecoder(
+            address=3,
+            ignore_idle=True,
+            signal_timeout=0.5,
+            receiver=mock_rx,
+            clock=lambda: now[0],
+        )
+        dec.on_signal_loss = lambda: losses.append(now[0])
+
+        pkts = dec.poll()
+        self.assertEqual(pkts, [])
+        self.assertTrue(dec.has_signal)
+        self.assertEqual(dec.stats["packets_valid"], 2)
+        self.assertEqual(losses, [])
+
+        now[0] = 1.4
+        dec.poll()
+        self.assertTrue(dec.has_signal)
+        self.assertEqual(losses, [])
+        dec.deinit()
 
 
 if __name__ == "__main__":
