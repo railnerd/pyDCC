@@ -142,12 +142,14 @@ class DCCDecoder:
 
     @property
     def stats(self):
-        """Return framer diagnostic counters."""
+        """Return framer and PIO FIFO diagnostic counters."""
         return {
             "bits_processed": self.framer.bits_processed,
             "packets_valid": self.framer.packets_valid,
             "packets_invalid_checksum": self.framer.packets_invalid_checksum,
             "packets_invalid_length": self.framer.packets_invalid_length,
+            "fifo_high_water": getattr(self._receiver, "fifo_high_water", 0),
+            "fifo_full_events": getattr(self._receiver, "fifo_full_events", 0),
         }
 
     def reset_change_cache(self):

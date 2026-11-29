@@ -179,12 +179,13 @@ try:
             gc.collect()
             s = decoder.stats
             print(
-                "[stats] bits=%d valid=%d bad_xor=%d bad_len=%d free=%d"
+                "[stats] bits=%d valid=%d bad_xor=%d bad_len=%d fifo_max=%d/8 free=%d"
                 % (
                     s["bits_processed"],
                     s["packets_valid"],
                     s["packets_invalid_checksum"],
                     s["packets_invalid_length"],
+                    s["fifo_high_water"],
                     gc.mem_free(),
                 )
             )

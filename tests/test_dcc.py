@@ -633,13 +633,16 @@ class TestDCCDecoderIntegration(unittest.TestCase):
                 self.is_active = bool(val)
 
         fake_sm = _FakeMicroPythonSM(words)
+        expected_fifo = len(words)
         rx = DCCPIOReceiver(_sm=fake_sm)
-        self.assertEqual(rx.in_waiting, len(words))
+        self.assertEqual(rx.in_waiting, expected_fifo)
         dec = DCCDecoder(accessory_offset=4, receiver=rx)
         pkts = dec.poll()
+        fifo_max = dec.stats["fifo_high_water"]
         dec.deinit()
 
         self.assertFalse(fake_sm.is_active)
+        self.assertEqual(fifo_max, expected_fifo)
         self.assertEqual(len(pkts), 1)
         self.assertEqual(pkts[0].address, 5)
 

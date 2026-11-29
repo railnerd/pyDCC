@@ -75,7 +75,7 @@ RP2350 MicroPython NMRA DCC Decoder starting on GP0...
 [LOCO] addr=3 dir=FWD speed=14
 [FUNC] addr=3 F0=1
 [ACCESSORY] addr=1 (board=1 port=0) output=1 active=True
-[stats] bits=208350 valid=4356 bad_xor=0 bad_len=0 free=358976
+[stats] bits=208350 valid=4356 bad_xor=0 bad_len=0 fifo_max=1/8 free=358976
 ```
 
 ### Onboard RGB LED Indicator (Tiny 2350)
@@ -164,6 +164,7 @@ finally:
 | `scripts/build_mpy.sh` | Compiles `dcc_protocol.py`, `dcc_pio.py`, and `dcc_decoder.py` with `mpy-cross` (`-march=armv7emsp -O2`) and optionally deploys via `mpremote` |
 | `examples/turnout_servo.py` | Hobby servo turnout controller driven by `on_accessory` |
 | `examples/loco_motor_lights.py` | H-bridge motor + directional F0 headlight decoder with `on_signal_loss` safe-stop |
+| `examples/signal_decoder.py` | Multi-aspect signal head LED controller driven by extended accessory aspect packets |
 | `tests/test_dcc.py` | Host-side unit tests and cycle-accurate PIO waveform simulator |
 
 ---

@@ -12,5 +12,5 @@
 - [ ] **RailCom cutout awareness** — Optional handling/ignoring of RailCom cutout windows if enabled on the command station.
 
 ## Examples
-- [ ] **Signal decoder** — Multi-aspect signal head LED controller driven by extended accessory aspect packets (`PACKET_ACCESSORY_EXTENDED`) and/or basic accessory addresses.
+- [x] **Signal decoder** — Multi-aspect signal head LED controller driven by extended accessory aspect packets (`PACKET_ACCESSORY_EXTENDED`) and/or basic accessory addresses (`examples/signal_decoder.py`).
 - [ ] **Pico 2 W Wi-Fi monitor** — Stream decoded DCC packets or a live throttle/turnout dashboard over Wi-Fi.

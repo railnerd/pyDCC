@@ -113,6 +113,9 @@ class DCCPIOReceiver:
         else:
             self._sm = _sm
 
+        self.fifo_high_water = 0
+        self.fifo_full_events = 0
+
     @property
     def in_waiting(self):
         """Number of 32-bit words currently waiting in the PIO RX FIFO."""
@@ -123,6 +126,12 @@ class DCCPIOReceiver:
         if packets is None and on_packet is None:
             packets = []
         sm = self._sm
+
+        n = sm.rx_fifo()
+        if n > self.fifo_high_water:
+            self.fifo_high_water = n
+        if n >= 8:
+            self.fifo_full_events += 1
 
         while sm.rx_fifo() > 0:
             # 30-bit words fit in MicroPython small ints (0..0x3FFFFFFF) with zero
