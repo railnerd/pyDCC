@@ -176,6 +176,7 @@ try:
         now_ms = time.ticks_ms()
         if time.ticks_diff(now_ms, last_stats_ms) >= 30000:
             last_stats_ms = now_ms
+            gc.collect()
             s = decoder.stats
             print(
                 "[stats] bits=%d valid=%d bad_xor=%d bad_len=%d free=%d"
