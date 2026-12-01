@@ -56,12 +56,11 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
 You'll need **Python 3.9+** on your computer. Install the MicroPython command-line tools with `pip`:
 
 ```bash
-python3 -m pip install --upgrade mpremote mpy-cross esptool
+python3 -m pip install --upgrade mpremote mpy-cross
 ```
 
 - **`mpremote`** — Copies files to the RP2350, opens the serial REPL, and resets the board.
 - **`mpy-cross`** — Compiles `.py` modules into `.mpy` bytecode + `@micropython.viper` machine code for `scripts/build_mpy.sh` *(make sure your `mpy-cross` version matches the MicroPython version on your board, e.g., `v1.29.0`)*.
-- **`esptool`** — Useful if you also flash ESP32 boards in your workflow *(not required for RP2350 UF2 flashing)*.
 
 ---
 
@@ -70,7 +69,7 @@ python3 -m pip install --upgrade mpremote mpy-cross esptool
 1. Download the latest **MicroPython `.uf2`** firmware for your board:
    - **Raspberry Pi Pico 2**: [micropython.org/download/RPI_PICO2](https://micropython.org/download/RPI_PICO2/)
    - **Raspberry Pi Pico 2 W**: [micropython.org/download/RPI_PICO2_W](https://micropython.org/download/RPI_PICO2_W/)
-   - **Pimoroni Tiny 2350**: [micropython.org/download/PIMORONI_TINY2350](https://micropython.org/download/PIMORONI_TINY2350/)
+   - **Pimoroni Tiny 2350**: [github.com/pimoroni/pimoroni-pico/releases](https://github.com/pimoroni/pimoroni-pico/releases)
 2. Hold the **`BOOTSEL`** button (or **`BOOT`** on the Tiny 2350) while plugging the USB cable into your computer. Release the button once the **`RP2350`** USB drive appears.
 3. Drag and drop (or copy) the downloaded `.uf2` file onto the **`RP2350`** drive. The board will automatically reboot into MicroPython.
 4. Verify your computer sees the board:
