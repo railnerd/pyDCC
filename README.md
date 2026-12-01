@@ -51,11 +51,39 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
 
 ---
 
+## Prerequisites (Host Computer)
+
+You'll need **Python 3.9+** on your computer. Install the MicroPython command-line tools with `pip`:
+
+```bash
+python3 -m pip install --upgrade mpremote mpy-cross esptool
+```
+
+- **`mpremote`** — Copies files to the RP2350, opens the serial REPL, and resets the board.
+- **`mpy-cross`** — Compiles `.py` modules into `.mpy` bytecode + `@micropython.viper` machine code for `scripts/build_mpy.sh` *(make sure your `mpy-cross` version matches the MicroPython version on your board, e.g., `v1.29.0`)*.
+- **`esptool`** — Useful if you also flash ESP32 boards in your workflow *(not required for RP2350 UF2 flashing)*.
+
+---
+
+## Installing MicroPython on Pico 2 / Tiny 2350
+
+1. Download the latest **MicroPython `.uf2`** firmware for your board:
+   - **Raspberry Pi Pico 2**: [micropython.org/download/RPI_PICO2](https://micropython.org/download/RPI_PICO2/)
+   - **Raspberry Pi Pico 2 W**: [micropython.org/download/RPI_PICO2_W](https://micropython.org/download/RPI_PICO2_W/)
+   - **Pimoroni Tiny 2350**: [micropython.org/download/PIMORONI_TINY2350](https://micropython.org/download/PIMORONI_TINY2350/)
+2. Hold the **`BOOTSEL`** button (or **`BOOT`** on the Tiny 2350) while plugging the USB cable into your computer. Release the button once the **`RP2350`** USB drive appears.
+3. Drag and drop (or copy) the downloaded `.uf2` file onto the **`RP2350`** drive. The board will automatically reboot into MicroPython.
+4. Verify your computer sees the board:
+   ```bash
+   mpremote devs
+   ```
+
+---
+
 ## Quick Start (5-Minute Setup)
 
-1. Flash **MicroPython** for RP2350 onto your Tiny 2350 or Pico 2 / Pico 2 W.
-2. Find your board's serial port with `mpremote devs` (for example `/dev/cu.usbmodem1101` on macOS, or `COMx` on Windows).
-3. Copy the files to the board's flash and reset:
+1. Find your board's serial port with `mpremote devs` (for example `/dev/cu.usbmodem1101` on macOS, or `COMx` on Windows).
+2. Copy the files to the board's flash and reset:
    ```bash
    mpremote cp dcc_protocol.py dcc_pio.py dcc_decoder.py main.py : + reset
    ```
@@ -63,11 +91,11 @@ The **Geoff Bunza DCC Front End board** (the 6N137 optocoupler circuit populariz
    ```bash
    ./scripts/build_mpy.sh --deploy /dev/cu.usbmodem1101
    ```
-4. Open the REPL to watch decoded packets:
+3. Open the REPL to watch decoded packets:
    ```bash
    mpremote repl
    ```
-5. Select **Loco 3** on your throttle or throw a turnout — `main.py` filters out repeated DCC refresh packets, prints only changes, and logs a `[stats]` health line (including free heap bytes) every **30 seconds**:
+4. Select **Loco 3** on your throttle or throw a turnout — `main.py` filters out repeated DCC refresh packets, prints only changes, and logs a `[stats]` health line (including free heap bytes) every **30 seconds**:
 
 ```text
 RP2350 MicroPython NMRA DCC Decoder starting on GP0...
